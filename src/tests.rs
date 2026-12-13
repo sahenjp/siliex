@@ -944,10 +944,17 @@ mod checks {
     }
 
     fn synthetic_dense_gguf(path: &str, embedding: DType, qwen3: bool) {
-        synthetic_dense_gguf_impl(path, embedding, qwen3, false, 64);
+        synthetic_dense_gguf_impl(path, embedding, qwen3, false, 64, 99);
     }
 
-    fn synthetic_dense_gguf_impl(path: &str, embedding: DType, qwen3: bool, gemma2: bool, context: u32) {
+    fn synthetic_dense_gguf_impl(
+        path: &str,
+        embedding: DType,
+        qwen3: bool,
+        gemma2: bool,
+        context: u32,
+        seed: u64,
+    ) {
         const VOCAB: u64 = 64;
         let embd = 64.max(embedding.block_size()) as u64;
         const FF: u64 = 128;
@@ -958,7 +965,7 @@ mod checks {
         let hd = if qwen3 { 32 } else { embd / N_HEAD };
         let q_dim = N_HEAD * hd;
         let kv_dim = N_KV * hd;
-        let mut rng = Lcg(99);
+        let mut rng = Lcg(seed);
         let mut make_t = |name: String, dims: Vec<u64>, fill: Option<f32>| {
             let n: usize = dims.iter().map(|&d| d as usize).product();
             let dtype = if qwen3 && dims.len() == 2 {
@@ -1245,7 +1252,7 @@ mod checks {
     fn test_gemma2_post_norms_and_softcapping() {
         let path = std::env::temp_dir().join("vortex_synth_gemma2_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
-        synthetic_dense_gguf_impl(&path_s, DType::F32, false, true, 64);
+        synthetic_dense_gguf_impl(&path_s, DType::F32, false, true, 64, 99);
         let gguf = GgufFile::open(&path_s).unwrap();
         let cfg = gguf.extract_config();
         assert_eq!(cfg.attn_logit_softcapping, 30.0);
@@ -1373,7 +1380,7 @@ mod checks {
 
         let path = std::env::temp_dir().join(format!("vortex_photon_input_{}.gguf", std::process::id()));
         let converted = path.with_extension("photon.gguf");
-        synthetic_dense_gguf_impl(&path.to_string_lossy(), DType::F32, false, false, 128);
+        synthetic_dense_gguf_impl(&path.to_string_lossy(), DType::F32, false, false, 128, 99);
         convert_gguf_to_photon(&path, &converted, PhotonConvertOptions::default()).unwrap();
         for (gguf_path, flag) in [(&path, true), (&converted, false)] {
             let gguf = GgufFile::open(gguf_path.to_string_lossy()).unwrap();
@@ -1865,6 +1872,9 @@ mod checks {
         let ptx = include_str!("cuda_ops.ptx");
         for symbol in [
             "rmsnorm_f32",
+            "layernorm_f32",
+            "add_pos_emb_f32",
+            "gelu_tanh_f32",
             "add_bias_f32",
             "add_residual_f32",
             "rope_f32",
@@ -1872,6 +1882,7 @@ mod checks {
             "kv_cache_write",
             "flash_decode_f32",
             "argmax_f32",
+            "spec_penalty_f32",
             "embed_f32",
             "embed_f16",
             "embed_q8_0",
@@ -1895,7 +1906,7 @@ mod checks {
         assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Mistral));
         assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Phi3));
         assert!(!crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Gemma));
-        assert!(!crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Gpt2));
+        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Gpt2));
     }
 
     #[test]
@@ -2111,6 +2122,354 @@ mod checks {
         }
         drop((model, gguf));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cuda_speculative_greedy_matches_standard_generation() {
+        use crate::backend::BackendKind;
+        use crate::transformer::{SpeculativeDecoder, TransformerOptions};
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let target_path = dir.join(format!("vortex_spec_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("vortex_spec_draft_{pid}.gguf"));
+        let target_s = target_path.to_string_lossy().into_owned();
+        let draft_s = draft_path.to_string_lossy().into_owned();
+        // The draft shares the target's weights but embeds with a different
+        // precision, so its proposals are strongly correlated yet
+        // occasionally disagree: an honest acceptance/rejection mix.
+        synthetic_dense_gguf_impl(&target_s, DType::Q8_0, true, false, 64, 99);
+        synthetic_dense_gguf_impl(&draft_s, DType::F32, true, false, 64, 99);
+        let target_gguf = GgufFile::open(&target_s).unwrap();
+        let draft_gguf = GgufFile::open(&draft_s).unwrap();
+        let prompt: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        let params = SampleParams {
+            temperature: 0.0,
+            ..SampleParams::default()
+        };
+        let count = 24;
+
+        let mut standard = Transformer::with_options(
+            &target_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        if !standard.backend_summary().starts_with("CUDA") {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            return;
+        }
+        let mut history = prompt.clone();
+        let mut kv = standard.new_kv_cache(64, KvDtype::F16);
+        let mut sampler = Sampler::new(params.clone());
+        let mut logits = standard.prefill(&prompt, &mut kv).unwrap().to_vec();
+        let mut reference = Vec::new();
+        for _ in 0..count {
+            let token = sampler.sample(&mut logits, &history);
+            reference.push(token);
+            history.push(token);
+            logits = standard
+                .forward(token, history.len() - 1, &mut kv)
+                .unwrap()
+                .to_vec();
+        }
+        drop((standard, kv));
+
+        let mut target = Transformer::with_options(
+            &target_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        let mut draft = Transformer::with_options(
+            &draft_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        let mut decoder = SpeculativeDecoder::new(
+            &mut target,
+            &mut draft,
+            &prompt,
+            params,
+            4,
+            64,
+            KvDtype::F16,
+        )
+        .unwrap();
+        assert!(decoder.device_verify(), "device-resident verification expected");
+        let mut actual = Vec::new();
+        while actual.len() < count {
+            let block = decoder.step(count - actual.len(), |_| false).unwrap();
+            assert!(!block.is_empty());
+            actual.extend_from_slice(block);
+        }
+        assert_eq!(actual, reference, "greedy tokens must match standard generation");
+        assert_eq!(
+            decoder.accepted(),
+            decoder.drafted(),
+            "a correlated draft should be fully accepted, drafted={} accepted={}",
+            decoder.drafted(),
+            decoder.accepted()
+        );
+        drop(decoder);
+        drop((target, draft, target_gguf, draft_gguf));
+        let _ = std::fs::remove_file(&target_path);
+        let _ = std::fs::remove_file(&draft_path);
+    }
+
+    /// An uncorrelated draft is rejected everywhere: every block commits only
+    /// the corrected token and the recurrent-state rollback runs, while the
+    /// committed stream still matches standard greedy generation exactly.
+    #[test]
+    fn cuda_speculative_rejections_match_standard_generation() {
+        use crate::backend::BackendKind;
+        use crate::transformer::{SpeculativeDecoder, TransformerOptions};
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let target_path = dir.join(format!("vortex_spec_rej_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("vortex_spec_rej_draft_{pid}.gguf"));
+        let target_s = target_path.to_string_lossy().into_owned();
+        let draft_s = draft_path.to_string_lossy().into_owned();
+        synthetic_dense_gguf_impl(&target_s, DType::Q8_0, true, false, 64, 99);
+        synthetic_dense_gguf_impl(&draft_s, DType::Q8_0, true, false, 64, 4242);
+        let target_gguf = GgufFile::open(&target_s).unwrap();
+        let draft_gguf = GgufFile::open(&draft_s).unwrap();
+        let prompt: Vec<u32> = vec![3, 1, 4, 1, 5, 9, 2, 6];
+        let params = SampleParams {
+            temperature: 0.0,
+            ..SampleParams::default()
+        };
+        let count = 24;
+
+        let mut standard = Transformer::with_options(
+            &target_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        if !standard.backend_summary().starts_with("CUDA") {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            return;
+        }
+        let mut history = prompt.clone();
+        let mut kv = standard.new_kv_cache(64, KvDtype::F16);
+        let mut sampler = Sampler::new(params.clone());
+        let mut logits = standard.prefill(&prompt, &mut kv).unwrap().to_vec();
+        let mut reference = Vec::new();
+        for _ in 0..count {
+            let token = sampler.sample(&mut logits, &history);
+            reference.push(token);
+            history.push(token);
+            logits = standard
+                .forward(token, history.len() - 1, &mut kv)
+                .unwrap()
+                .to_vec();
+        }
+        drop((standard, kv));
+
+        let mut target = Transformer::with_options(
+            &target_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        let mut draft = Transformer::with_options(
+            &draft_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        let mut decoder = SpeculativeDecoder::new(
+            &mut target,
+            &mut draft,
+            &prompt,
+            params,
+            4,
+            64,
+            KvDtype::F16,
+        )
+        .unwrap();
+        assert!(decoder.device_verify(), "device-resident verification expected");
+        let mut actual = Vec::new();
+        while actual.len() < count {
+            let block = decoder.step(count - actual.len(), |_| false).unwrap();
+            assert!(!block.is_empty());
+            actual.extend_from_slice(block);
+        }
+        assert_eq!(actual, reference, "greedy tokens must match standard generation");
+        assert_eq!(
+            decoder.accepted(),
+            0,
+            "an uncorrelated draft must be rejected, drafted={}",
+            decoder.drafted()
+        );
+        drop(decoder);
+        drop((target, draft, target_gguf, draft_gguf));
+        let _ = std::fs::remove_file(&target_path);
+        let _ = std::fs::remove_file(&draft_path);
+    }
+
+    #[test]
+    fn cuda_self_spec_greedy_matches_standard_generation() {
+        use crate::backend::BackendKind;
+        use crate::transformer::TransformerOptions;
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("vortex_self_spec_{pid}.gguf"));
+        let path_s = path.to_string_lossy().into_owned();
+        synthetic_dense_gguf(&path_s, DType::Q8_0, true);
+        let gguf = GgufFile::open(&path_s).unwrap();
+        let prompt: Vec<u32> = vec![5, 9, 2, 6, 5, 3, 5];
+        let params = SampleParams {
+            temperature: 0.0,
+            ..SampleParams::default()
+        };
+        let count = 24;
+
+        let mut model = Transformer::with_options(
+            &gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        if !model.backend_summary().starts_with("CUDA") {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            return;
+        }
+
+        // Standard greedy reference.
+        let mut history = prompt.clone();
+        let mut kv = model.new_kv_cache(64, KvDtype::F16);
+        let mut sampler = Sampler::new(params.clone());
+        let mut logits = model.prefill(&prompt, &mut kv).unwrap().to_vec();
+        let mut reference = Vec::new();
+        for _ in 0..count {
+            let token = sampler.sample(&mut logits, &history);
+            reference.push(token);
+            history.push(token);
+            logits = model
+                .forward(token, history.len() - 1, &mut kv)
+                .unwrap()
+                .to_vec();
+        }
+        drop(kv);
+
+        // LayerSkip with device-resident drafting and verification.
+        let mut spec = SelfSpeculativeDecoder::new(2, 3);
+        let mut kv = model.new_kv_cache(64, KvDtype::F16);
+        let mut sampler = Sampler::new(params);
+        let mut logits = model.prefill(&prompt, &mut kv).unwrap().to_vec();
+        let mut history = prompt.clone();
+        let mut next_tok = sampler.sample(&mut logits, &history);
+        let mut pos = history.len();
+        let mut generated = 0;
+        let mut actual = Vec::new();
+        while generated < count {
+            actual.push(next_tok);
+            history.push(next_tok);
+            generated += 1;
+            if generated >= count {
+                break;
+            }
+            let batch = spec
+                .step(&mut model, &mut kv, &mut sampler, next_tok, pos, &history)
+                .unwrap();
+            pos += batch.len();
+            for &tok in batch.iter().take(batch.len().saturating_sub(1)) {
+                if generated >= count {
+                    break;
+                }
+                actual.push(tok);
+                history.push(tok);
+                generated += 1;
+            }
+            next_tok = *batch.last().unwrap_or(&next_tok);
+        }
+        assert_eq!(actual, reference, "LayerSkip tokens must match standard generation");
+        assert!(
+            !kv.cpu_only(),
+            "LayerSkip verification must stay device-resident"
+        );
+        assert!(spec.total_accepted() > 0, "expected some acceptance");
+        drop((spec, kv, model, gguf));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cuda_speculative_stochastic_rejection_runs_on_device() {
+        use crate::backend::BackendKind;
+        use crate::transformer::{SpeculativeDecoder, TransformerOptions};
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let target_path = dir.join(format!("vortex_spec_st_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("vortex_spec_st_draft_{pid}.gguf"));
+        let target_s = target_path.to_string_lossy().into_owned();
+        let draft_s = draft_path.to_string_lossy().into_owned();
+        synthetic_dense_gguf_impl(&target_s, DType::Q8_0, true, false, 64, 99);
+        synthetic_dense_gguf_impl(&draft_s, DType::Q8_0, true, false, 64, 1234);
+        let target_gguf = GgufFile::open(&target_s).unwrap();
+        let draft_gguf = GgufFile::open(&draft_s).unwrap();
+        let prompt: Vec<u32> = vec![7, 11, 2, 13, 1];
+        let params = SampleParams {
+            temperature: 0.8,
+            ..SampleParams::default()
+        };
+        let count = 24;
+
+        let mut target = Transformer::with_options(
+            &target_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        if !target.backend_summary().starts_with("CUDA") {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            return;
+        }
+        let mut draft = Transformer::with_options(
+            &draft_gguf,
+            1,
+            BackendKind::Cuda,
+            TransformerOptions::default(),
+        )
+        .unwrap();
+        let mut decoder = SpeculativeDecoder::new(
+            &mut target,
+            &mut draft,
+            &prompt,
+            params,
+            4,
+            64,
+            KvDtype::F16,
+        )
+        .unwrap();
+        assert!(decoder.device_verify(), "device-resident verification expected");
+        let mut actual = Vec::new();
+        while actual.len() < count {
+            let block = decoder.step(count - actual.len(), |_| false).unwrap();
+            assert!(!block.is_empty());
+            for &token in block {
+                assert!(token < 64, "token outside the vocabulary");
+                actual.push(token);
+            }
+        }
+        assert!(decoder.accepted() > 0, "expected some acceptance");
+        drop(decoder);
+        drop((target, draft, target_gguf, draft_gguf));
+        let _ = std::fs::remove_file(&target_path);
+        let _ = std::fs::remove_file(&draft_path);
     }
 
 }

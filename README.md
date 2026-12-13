@@ -15,7 +15,9 @@ Open `http://127.0.0.1:8080/` for streaming chat, image previews, model switchin
 
 ## Backends
 
-- **CUDA PTX 7.0.** Builds without the CUDA SDK. On `sm_80` and newer, eligible Q4_K, Q5_K, Q6_K, and Q8_0 projections use tiled FP16 Tensor Core MMA with optional split-K reduction for prefill batches of up to 512 tokens. Causal FlashAttention processes queries in tiles of 32 for eligible FP16 KV caches. Q5_K also supports native Q8_1 integer dot-product kernels for decode and batched prefill when MMA is unavailable. Supported devices without Tensor Core prefill use quantized kernels. GPU-resident decode supports grouped-query attention and per-head Q/K normalization. Greedy decode can replay CUDA Graphs and copy only the selected token ID to the host.
+- **CUDA PTX 7.0.** Builds without the CUDA SDK. On `sm_80` and newer, eligible Q4_K, Q5_K, Q6_K, and Q8_0 projections use tiled FP16 Tensor Core MMA with optional split-K reduction for prefill batches of up to 512 tokens. For `Q4_K` and `Q6_K`, MMA accumulates in FP16 and periodically promotes partial sums to FP32. Set `VORTEX_CUDA_FP32_ACCUM=1` to accumulate in FP32 throughout. The GEMM epilogue fuses `SiLU(Gate) * Up`.
+  - **Attention and decode.** Causal FlashAttention processes queries in tiles of 32 for eligible FP16 KV caches. Q5_K also supports native Q8_1 integer dot-product kernels for decode and batched prefill when MMA is unavailable. Supported devices without Tensor Core prefill use quantized kernels. GPU-resident decode supports grouped-query attention and fuses per-head Q/K normalization, RoPE, and FP16 KV cache writes. Greedy decode can replay CUDA Graphs and copy only the selected token ID to the host.
+  - **GPU-resident models.** Qwen3.5 hybrid layers support Gated DeltaNet with both fused and separate QKV, gate, beta, and alpha projections. GPT-2 runs on the GPU with LayerNorm, learned position embeddings, bias terms, GELU, and CUDA Graph replay.
 - **AMD HIP/ROCm.** Loads HIP and HIPRTC at runtime. It compiles quantized GEMV and batched projection kernels for the detected Wave32 RDNA or Wave64 CDNA device. Operations without a supported HIP kernel use the CPU backend.
 - **OpenCL 1.2+.** Supports 64-token split-K tiled batched prefill, native Q5_K embedding, GEMV, and tiled prefill, fused QKV projections across quantization formats, Q8_1 GEMV, and FlashDecode with direct Q8_1 output. GPU-resident execution includes Qwen3 per-head Q/K normalization and Phi-3 fused QKV layouts. Kernel sizing adapts to `CL_DEVICE_MAX_WORK_GROUP_SIZE` and `CL_DEVICE_LOCAL_MEM_SIZE`. AMD, Mesa, and RustiCL devices use wave-aligned workgroup sizing and relaxed math, with a baseline compiler fallback. The generic implementation supports workgroup limits down to 8 work-items and 3 KiB of local memory.
 - **CPU SIMD.** On x86-64, runtime AVX2, FMA, and F16C detection enables causal attention kernels and 6 × 16 prefill panels for Q4_K, Q6_K, and Q8_0. AVX-512 VNNI accelerates supported quantized dot products. On ARM64, NEON kernels also use the `dotprod` extension when detected. The CPU backend uses an adaptive-spin thread pool for parallel work and includes portable scalar fallbacks.
@@ -148,11 +150,12 @@ The Playground streams chat with a token rate and first-token latency, sampling 
 | `VORTEX_HIP_DEVICE` | Prefer a zero-based HIP device index. |
 | `VORTEX_OPENCL_DEVICE` | Prefer a zero-based OpenCL device index or a case-insensitive device-name substring. |
 | `VORTEX_CUDA_NO_MMA` | Set to disable CUDA Tensor Core kernels. |
+| `VORTEX_CUDA_FP32_ACCUM` | Set to `1` to force FP32 Tensor Core accumulation during CUDA MMA prefill. Unset to restore the default. |
 | `VORTEX_CUDA_NO_GRAPH` | Set to disable CUDA Graph capture and replay. |
 
 ## Multi-model benchmarks
 
-Throughput is in tokens per second on Linux x86-64 with an NVIDIA GeForce RTX 3070 and an AMD Ryzen 7 5700X. CPU benchmarks use eight threads. `pp64` and `pp512` measure prompt processing, and `tg128` measures generation of 128 tokens. The GPU decode figures show the number of tokens already in the KV cache.
+Throughput is in tokens per second on Linux x86-64 with an NVIDIA GeForce RTX 3070 and an AMD Ryzen 7 5700X. CPU benchmarks use eight threads. `pp64` and `pp512` measure prompt processing, and `tg128` measures generation of 128 tokens. Where shown, `ctx64` and `ctx512` indicate the number of tokens in the KV cache when generation starts.
 
 | Model | Device | Measurements | vortex-llm | llama.cpp |
 | --- | --- | --- | ---: | ---: |
@@ -160,6 +163,11 @@ Throughput is in tokens per second on Linux x86-64 with an NVIDIA GeForce RTX 30
 | Qwen2.5-1.5B-Instruct Q4_K_M | CPU (8 threads) | pp64 / pp512 / tg128 | 228.41 / 236.15 / 34.67 | 153.6 / 178.6 / 33.71 |
 | Qwen3-0.6B Q8_0 | GPU (CUDA / Vulkan) | pp64 / pp512 / tg128 (ctx64) / tg128 (ctx512) | 12,280 / 27,694 / 426 / 398 | 9,944 / 18,380 / 382 / 347 |
 | Qwen3-0.6B Q8_0 | CPU (8 threads) | pp64 / pp512 / tg128 | 242.70 / 244.45 / 36.66 | 203.1 / 232.4 / 30.44 |
+| Qwen3-4B Q4_K_M | GPU | pp64 / pp512 / tg128 (ctx64) / tg128 (ctx512) | 4,147 / 6,597 / 149 / 141 | 2,278 / 4,918 / 111 / 116 |
+| Qwen3-4B Q4_K_M | CPU (8 threads) | pp64 / tg128 | 55.51 / 6.71 | 26.09 / 4.06 |
+| Qwen3.5 Hybrid 0.8B (Gated DeltaNet) Q4_K_M | GPU | pp64 / tg128 | 10,854 / 503.9 | 8,083 / 300.4 |
+| PLaMo-3 0.8B Q4_K_M | GPU | pp64 / tg128 | 15,647 / 586.5 | 12,571 / 432.9 |
+| GPT-2 310M Q8_0 | GPU | pp64 / tg128 | 19,656 / 697.0 | 11,896 / 284.5 |
 
 An earlier run measured Llama-3.2-1B-Instruct Q4_K_M with `pp64 / tg128`. The vortex-llm figures are medians of three runs with a 64-token prefix for decode. The llama.cpp figures are means of three runs on build 12359 (`b1b770d90d`) with an empty KV cache at the start of decode.
 

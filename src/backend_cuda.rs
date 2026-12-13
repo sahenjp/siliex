@@ -3,7 +3,7 @@
 
 use crate::dynlib::DynLib;
 use crate::types::{DType, TensorView};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::Arc;
@@ -42,6 +42,7 @@ type CuMemAlloc = unsafe extern "system" fn(*mut CuDriverPtr, usize) -> CuResult
 type CuMemFree = unsafe extern "system" fn(CuDriverPtr) -> CuResult;
 type CuMemcpyHtoD = unsafe extern "system" fn(CuDriverPtr, *const c_void, usize) -> CuResult;
 type CuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, CuDriverPtr, usize) -> CuResult;
+type CuMemcpyDtoD = unsafe extern "system" fn(CuDriverPtr, CuDriverPtr, usize) -> CuResult;
 type CuLaunchKernel = unsafe extern "system" fn(
     CuFunction,
     u32,
@@ -77,6 +78,8 @@ struct CudaFns {
     free: CuMemFree,
     htod: CuMemcpyHtoD,
     dtoh: CuMemcpyDtoH,
+    dtod: CuMemcpyDtoD,
+    dtod_async: unsafe extern "system" fn(CuDriverPtr, CuDriverPtr, usize, CuStream) -> CuResult,
     launch: CuLaunchKernel,
     stream_create: CuStreamCreate,
     stream_sync: unsafe extern "system" fn(CuStream) -> CuResult,
@@ -108,6 +111,14 @@ impl CudaFns {
             return CUDA_ERROR_INVALID_VALUE;
         };
         (self.htod)(dst, src, bytes)
+    }
+
+    #[inline]
+    unsafe fn dtod(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> CuResult {
+        let (Ok(dst), Ok(src)) = (CuDriverPtr::try_from(dst), CuDriverPtr::try_from(src)) else {
+            return CUDA_ERROR_INVALID_VALUE;
+        };
+        (self.dtod)(dst, src, bytes)
     }
 
     #[inline]
@@ -224,27 +235,40 @@ impl GraphFns {
 struct DecodeGraph {
     fns: GraphFns,
     exec: CuGraphExec,
-    host_step: *mut [u32; 2],
+    /// Eight pinned step records. A graph launch uploads (token, pos) from
+    /// one slot with an async copy on `stream`; callers that launch several
+    /// graphs before synchronizing (the speculative verify) must not exceed
+    /// eight launches between syncs, so no slot is rewritten while its copy
+    /// may still be in flight.
+    host_steps: *mut [u32; 2],
+    slot: usize,
     device_step: CuDevicePtr,
 }
 
 impl DecodeGraph {
     const STEP_BYTES: usize = std::mem::size_of::<[u32; 2]>();
+    const SLOTS: usize = 8;
 
     unsafe fn new(fns: GraphFns, driver: &CudaFns) -> Option<Self> {
         let mut device_step = 0;
         if driver.alloc(&mut device_step, Self::STEP_BYTES) != CUDA_SUCCESS {
             return None;
         }
-        let mut host_step = std::ptr::null_mut();
-        if (fns.host_alloc)(&mut host_step, Self::STEP_BYTES, 0) != CUDA_SUCCESS {
+        let mut host_steps = std::ptr::null_mut();
+        if (fns.host_alloc)(
+            &mut host_steps,
+            Self::STEP_BYTES * Self::SLOTS,
+            0,
+        ) != CUDA_SUCCESS
+        {
             driver.free(device_step);
             return None;
         }
         Some(Self {
             fns,
             exec: std::ptr::null_mut(),
-            host_step: host_step.cast(),
+            host_steps: host_steps.cast(),
+            slot: 0,
             device_step,
         })
     }
@@ -254,8 +278,44 @@ impl DecodeGraph {
         if !self.exec.is_null() {
             (self.fns.exec_destroy)(self.exec);
         }
-        (self.fns.host_free)(self.host_step.cast());
+        (self.fns.host_free)(self.host_steps.cast());
         driver.free(self.device_step);
+    }
+}
+
+// Two pinned buffers allow the CPU to fill one while DMA consumes the other.
+// Only one transfer is pending, so a stream fence suffices for reuse.
+struct UploadStaging {
+    fns: GraphFns,
+    buffers: *mut u8,
+    slot: usize,
+}
+
+impl UploadStaging {
+    const CHUNK: usize = 1 << 20;
+
+    unsafe fn new(fns: GraphFns) -> Option<Self> {
+        let mut buffers = std::ptr::null_mut();
+        if (fns.host_alloc)(&mut buffers, 2 * Self::CHUNK, 0) != CUDA_SUCCESS {
+            return None;
+        }
+        Some(Self { fns, buffers: buffers.cast(), slot: 0 })
+    }
+
+    unsafe fn copy(&mut self, driver: &CudaFns, stream: CuStream, mut dst: u64, src: &[u8]) -> bool {
+        for bytes in src.chunks(Self::CHUNK) {
+            let host = self.buffers.add(self.slot * Self::CHUNK);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), host, bytes.len());
+            let Ok(ptr) = CuDriverPtr::try_from(dst) else { return false };
+            if (driver.stream_sync)(stream) != CUDA_SUCCESS
+                || (self.fns.copy_step)(ptr, host.cast(), bytes.len(), stream) != CUDA_SUCCESS
+            {
+                return false;
+            }
+            self.slot ^= 1;
+            dst += bytes.len() as u64;
+        }
+        true
     }
 }
 
@@ -294,6 +354,8 @@ impl BatchDecodeGraphs {
 struct TensorCoreKernels {
     module: CuModule,
     gemm: CuFunction,
+    direct: CuFunction,
+    fp32_accum: bool,
     sum_split_k: CuFunction,
     pack: CuFunction,
     cast_input: CuFunction,
@@ -301,15 +363,9 @@ struct TensorCoreKernels {
     flash_prefill: CuFunction,
 }
 
-// Keep the baseline operations loadable on SM70. The Tensor Core entry lives
-// in cuda_ops.ptx and is linked into the SM80 PTX module.
-const CUDA_OPS: &str = include_str!("cuda_ops.ptx");
-const SM80_OPS_MARKER: &str = "// BEGIN SM80 OPERATIONS\n";
-
 impl TensorCoreKernels {
     unsafe fn load(fns: &CudaFns) -> Option<Self> {
-        let (_, ampere_ops) = CUDA_OPS.split_once(SM80_OPS_MARKER)?;
-        let ptx = CString::new([include_str!("cuda_mma.ptx"), ampere_ops].concat()).ok()?;
+        let ptx = CString::new(include_str!("cuda_mma.ptx")).ok()?;
         let mut module = std::ptr::null_mut();
         let rc = (fns.mod_load)(&mut module, ptx.as_ptr().cast());
         if rc != CUDA_SUCCESS {
@@ -318,6 +374,7 @@ impl TensorCoreKernels {
             }
             return None;
         }
+        let mut direct = std::ptr::null_mut();
         let mut gemm = std::ptr::null_mut();
         let mut sum_split_k = std::ptr::null_mut();
         let mut pack = std::ptr::null_mut();
@@ -325,6 +382,7 @@ impl TensorCoreKernels {
         let mut silu_mul = std::ptr::null_mut();
         let mut flash_prefill = std::ptr::null_mut();
         if (fns.mod_fn)(&mut gemm, module, c"gemm_k_f16".as_ptr()) != CUDA_SUCCESS
+            || (fns.mod_fn)(&mut direct, module, c"gemm_direct".as_ptr()) != CUDA_SUCCESS
             || (fns.mod_fn)(&mut sum_split_k, module, c"sum_split_k".as_ptr()) != CUDA_SUCCESS
             || (fns.mod_fn)(&mut pack, module, c"pack_gemm_k".as_ptr()) != CUDA_SUCCESS
             || (fns.mod_fn)(&mut cast_input, module, c"cast_gemm_input_f16".as_ptr())
@@ -339,6 +397,9 @@ impl TensorCoreKernels {
         Some(Self {
             module,
             gemm,
+            direct,
+            // Choose once so packing and dispatch always agree on the lane layout.
+            fp32_accum: std::env::var_os("VORTEX_CUDA_FP32_ACCUM").is_some(),
             sum_split_k,
             pack,
             cast_input,
@@ -358,7 +419,7 @@ pub struct CudaBackend {
     debug: bool,
     gemv_mod: CuModule,
     ops_mod: CuModule,
-    tensor_cores: Option<TensorCoreKernels>,
+    tensor_cores: OnceCell<Option<TensorCoreKernels>>,
     fn_f32: CuFunction,
     fn_f16: CuFunction,
     fn_bf16: CuFunction,
@@ -378,6 +439,11 @@ pub struct CudaBackend {
     fn_q4k_unaligned: CuFunction,
     fn_q5k: CuFunction,
     fn_q6k: CuFunction,
+    fn_pack_decode: CuFunction,
+    fn_packed_q4: CuFunction,
+    fn_packed_q6: CuFunction,
+    // A packed plane offset depends on the full shape, including fused rows.
+    decode_cache: HashMap<(CuDevicePtr, usize, usize, bool), CuDevicePtr>,
     fn_qkv_k: CuFunction,
     fn_gemm_q4k: CuFunction,
     fn_gemm_q5k: CuFunction,
@@ -400,7 +466,10 @@ pub struct CudaBackend {
     fn_silu_mul: CuFunction,
     fn_silu_mul_q8: CuFunction,
     fn_rope_kv_write: CuFunction,
+    fn_norm_rope_128: CuFunction,
     fn_silu_mul_batch: CuFunction,
+    fn_layernorm: CuFunction,
+    fn_add_pos_emb: CuFunction,
     fn_gelu: CuFunction,
     fn_kv_write: CuFunction,
     fn_kv_evict: CuFunction,
@@ -409,6 +478,7 @@ pub struct CudaBackend {
     fn_flash_decode_f16: CuFunction,
     fn_flash_decode_batch_f16: CuFunction,
     fn_argmax: CuFunction,
+    fn_spec_penalty: CuFunction,
     fn_embed_f32: CuFunction,
     fn_embed_f16: CuFunction,
     fn_embed_q8: CuFunction,
@@ -432,6 +502,10 @@ pub struct CudaBackend {
     vram_budget: usize,
     used_vram: usize,
     resident_allocs: Vec<(CuDevicePtr, usize)>,
+    // Suballocate only the fixed, lifetime-of-model buffers. Rolling
+    // scratch and evictable weights must keep independent allocations.
+    resident_arena: Option<(CuDevicePtr, usize)>,
+    upload: Option<UploadStaging>,
     weights: HashMap<usize, CuDevicePtr>,
     d_x: CuDevicePtr,
     d_out: CuDevicePtr,
@@ -470,7 +544,6 @@ impl CudaBackend {
     }
 
     pub fn try_init() -> Option<Self> {
-        let (baseline_ops, _) = CUDA_OPS.split_once(SM80_OPS_MARKER)?;
         #[cfg(windows)]
         let names = &[c"nvcuda.dll"];
         #[cfg(not(windows))]
@@ -515,6 +588,12 @@ impl CudaBackend {
             free: sized_sym!(CuMemFree, "cuMemFree_v2", "cuMemFree"),
             htod: sized_sym!(CuMemcpyHtoD, "cuMemcpyHtoD_v2", "cuMemcpyHtoD"),
             dtoh: sized_sym!(CuMemcpyDtoH, "cuMemcpyDtoH_v2", "cuMemcpyDtoH"),
+            dtod: sized_sym!(CuMemcpyDtoD, "cuMemcpyDtoD_v2", "cuMemcpyDtoD"),
+            dtod_async: sized_sym!(
+                unsafe extern "system" fn(CuDriverPtr, CuDriverPtr, usize, CuStream) -> CuResult,
+                "cuMemcpyDtoDAsync_v2",
+                "cuMemcpyDtoDAsync"
+            ),
             launch: sym!(CuLaunchKernel, "cuLaunchKernel"),
             stream_create: sym!(CuStreamCreate, "cuStreamCreate"),
             stream_sync: sym!(unsafe extern "system" fn(CuStream) -> CuResult, "cuStreamSynchronize"),
@@ -591,7 +670,7 @@ impl CudaBackend {
                 return None;
             }
             let gemv_ptx = CString::new(include_str!("cuda_gemv.ptx")).ok()?;
-            let ops_ptx = CString::new(baseline_ops).ok()?;
+            let ops_ptx = CString::new(include_str!("cuda_ops.ptx")).ok()?;
             let mut gemv_mod = std::ptr::null_mut();
             let mut ops_mod = std::ptr::null_mut();
             let gemv_load = (fns.mod_load)(&mut gemv_mod, gemv_ptx.as_ptr().cast());
@@ -644,6 +723,10 @@ impl CudaBackend {
                 fn_q4k_unaligned: getfn!(gemv_mod, "gemv_q4_k"),
                 fn_q5k: getfn!(gemv_mod, "gemv_q5_k_fast"),
                 fn_q6k: getfn!(gemv_mod, "gemv_q6_k_fast"),
+                fn_pack_decode: getfn!(gemv_mod, "pack_decode_k"),
+                fn_packed_q4: getfn!(gemv_mod, "gemv_q4_k_repacked"),
+                fn_packed_q6: getfn!(gemv_mod, "gemv_q6_k_repacked"),
+                decode_cache: HashMap::new(),
                 fn_qkv_k: getfn!(gemv_mod, "gemv_qkv_k"),
                 fn_gemm_q4k: getfn!(gemv_mod, "gemm_q4_k_q8_1"),
                 fn_gemm_q5k: getfn!(gemv_mod, "gemm_q5_k_q8_1"),
@@ -666,7 +749,10 @@ impl CudaBackend {
                 fn_silu_mul: getfn!(ops_mod, "silu_mul_f32"),
                 fn_silu_mul_q8: getfn!(ops_mod, "silu_mul_q8_1_f32"),
                 fn_rope_kv_write: getfn!(ops_mod, "rope_kv_write_f16"),
+                fn_norm_rope_128: getfn!(ops_mod, "norm_rope_128"),
                 fn_silu_mul_batch: getfn!(ops_mod, "silu_mul_batch"),
+                fn_layernorm: getfn!(ops_mod, "layernorm_f32"),
+                fn_add_pos_emb: getfn!(ops_mod, "add_pos_emb_f32"),
                 fn_gelu: getfn!(ops_mod, "gelu_tanh_f32"),
                 fn_kv_evict: getfn!(ops_mod, "kv_cache_evict_f16"),
                 fn_kv_write: getfn!(ops_mod, "kv_cache_write"),
@@ -675,6 +761,7 @@ impl CudaBackend {
                 fn_flash_decode_f16: getfn!(ops_mod, "flash_decode_f16"),
                 fn_flash_decode_batch_f16: getfn!(ops_mod, "flash_decode_batch_f16"),
                 fn_argmax: getfn!(ops_mod, "argmax_f32"),
+                fn_spec_penalty: getfn!(ops_mod, "spec_penalty_f32"),
                 fn_embed_f32: getfn!(ops_mod, "embed_f32"),
                 fn_embed_f16: getfn!(ops_mod, "embed_f16"),
                 fn_embed_q8: getfn!(ops_mod, "embed_q8_0"),
@@ -698,6 +785,8 @@ impl CudaBackend {
                 vram_budget: total_mem.saturating_sub(CUDA_VRAM_HEADROOM),
                 used_vram: 0,
                 resident_allocs: Vec::new(),
+                resident_arena: None,
+                upload: None,
                 weights: HashMap::new(),
                 d_x: 0,
                 d_out: 0,
@@ -709,9 +798,9 @@ impl CudaBackend {
                 tensor_cores: if compute_major >= 8
                     && std::env::var_os("VORTEX_CUDA_NO_MMA").is_none()
                 {
-                    TensorCoreKernels::load(&fns)
+                    OnceCell::new()
                 } else {
-                    None
+                    OnceCell::from(None)
                 },
                 _lib: Arc::new(lib),
                 fns,
@@ -741,26 +830,40 @@ impl CudaBackend {
             }
             if graph.exec.is_null() {
                 if !graph.fns.begin(self.stream) {
+                    if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                        eprintln!("CUDA greedy graph capture failed at begin");
+                    }
                     graph.destroy(&self.fns, self.stream);
                     return None;
                 }
                 let enqueued = enqueue(self, graph.device_step);
                 let mut captured = std::ptr::null_mut();
                 let ended = (graph.fns.end)(self.stream, &mut captured) == CUDA_SUCCESS;
-                let ready = enqueued && ended && graph.fns.instantiate(&mut graph.exec, captured);
+                let ready = enqueued
+                    && ended
+                    && graph.fns.instantiate(&mut graph.exec, captured);
                 if !captured.is_null() {
                     (graph.fns.destroy)(captured);
                 }
                 if !ready {
+                    if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                        eprintln!(
+                            "CUDA greedy graph capture failed: enqueued={enqueued} ended={ended}"
+                        );
+                    }
                     graph.destroy(&self.fns, self.stream);
                     return None;
                 }
             }
-            // Greedy decode synchronizes in read_token before reusing the pinned input.
-            graph.host_step.write([token, pos]);
+            // The launch writes one of eight pinned slots; the speculative
+            // verify chains up to eight launches before synchronizing.
+            let slot = graph.slot;
+            graph.slot = (graph.slot + 1) % DecodeGraph::SLOTS;
+            let host_step = graph.host_steps.add(slot);
+            host_step.write([token, pos]);
             let ok = (graph.fns.copy_step)(
                 graph.device_step as CuDriverPtr,
-                graph.host_step.cast(),
+                host_step.cast(),
                 DecodeGraph::STEP_BYTES,
                 self.stream,
             ) == CUDA_SUCCESS
@@ -862,6 +965,12 @@ impl CudaBackend {
         shared_bytes: u32,
         params: &mut [*mut c_void],
     ) -> bool {
+        // Multiple CudaBackend instances (target + draft) each own a private
+        // context; cuLaunchKernel with a foreign context current fails with
+        // CUDA_ERROR_INVALID_HANDLE, so bind this backend's context before
+        // every launch. cuCtxSetCurrent on the already-current context is a
+        // cheap no-op.
+        (self.fns.ctx_set)(self.ctx);
         let rc = (self.fns.launch)(
             f,
             grid[0],
@@ -976,17 +1085,41 @@ impl CudaBackend {
         budget
     }
 
+    pub(crate) fn begin_resident_upload(&mut self, bytes: usize, layers: usize) {
+        // Include alignment padding for the layer vectors and fixed buffers.
+        // Avoid changing residency decisions on a tight VRAM budget.
+        let reserve = bytes.saturating_add((layers + 1) * 32 * 128);
+        if reserve <= self.available_vram() {
+            self.resident_arena = self.alloc_dev(reserve).map(|ptr| (ptr, reserve));
+        }
+        if let Some(graph) = &self.decode_graph {
+            self.upload = unsafe { UploadStaging::new(graph.fns) };
+        }
+    }
+
+    pub(crate) fn finish_resident_upload(&mut self) -> bool {
+        self.resident_arena = None;
+        let Some(upload) = self.upload.take() else { return true };
+        unsafe {
+            let status = (self.fns.stream_sync)(self.stream);
+            (upload.fns.host_free)(upload.buffers.cast());
+            status == CUDA_SUCCESS
+        }
+    }
+
     pub(crate) fn reset_resident(&mut self) {
         unsafe {
             (self.fns.ctx_set)(self.ctx);
             if let Some(graphs) = self.batch_decode_graphs.get_mut().take() {
                 graphs.destroy(&self.fns, self.stream);
             }
+            self.finish_resident_upload();
             for (ptr, bytes) in self.resident_allocs.drain(..) {
                 self.fns.free(ptr);
                 self.used_vram -= bytes;
             }
             self.weights.clear();
+            self.decode_cache.clear();
             self.d_x = 0;
             self.d_out = 0;
             self.d_x_cap = 0;
@@ -995,6 +1128,16 @@ impl CudaBackend {
     }
 
     pub fn alloc_dev(&mut self, bytes: usize) -> Option<CuDevicePtr> {
+        if let Some((next, remaining)) = &mut self.resident_arena {
+            // Start each matrix on a cache-line boundary.
+            let aligned = bytes.max(16).checked_next_multiple_of(128)?;
+            if aligned <= *remaining {
+                let ptr = *next;
+                *remaining -= aligned;
+                *next += aligned as u64;
+                return Some(ptr);
+            }
+        }
         if self.vram_used().saturating_add(bytes) > self.vram_budget {
             return None;
         }
@@ -1017,9 +1160,43 @@ impl CudaBackend {
             && (self.fns.stream_sync)(std::ptr::null_mut()) == CUDA_SUCCESS
     }
 
+    /// Make this backend's context current and drain every stream in it.
+    pub fn sync_context(&self) -> bool {
+        unsafe {
+            (self.fns.ctx_set)(self.ctx) == CUDA_SUCCESS && (self.fns.ctx_sync)() == CUDA_SUCCESS
+        }
+    }
+
+    /// Device-to-device copy (used to snapshot and restore recurrent state).
+    /// The copy is host synchronous, so callers order it against enqueued
+    /// kernels with `sync_context`.
+    pub fn copy_dev(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> bool {
+        unsafe {
+            (self.fns.ctx_set)(self.ctx);
+            self.fns.dtod(dst, src, bytes) == CUDA_SUCCESS
+        }
+    }
+
+    /// Stream-ordered device-to-device copy; safe to enqueue between kernels
+    /// on `self.stream` without host synchronization.
+    pub fn copy_dev_async(&self, dst: CuDevicePtr, src: CuDevicePtr, bytes: usize) -> bool {
+        unsafe {
+            (self.fns.ctx_set)(self.ctx);
+            (self.fns.dtod_async)(
+                dst as CuDriverPtr,
+                src as CuDriverPtr,
+                bytes,
+                self.stream,
+            ) == CUDA_SUCCESS
+        }
+    }
+
     pub fn htod_bytes(&mut self, dst: CuDevicePtr, src: &[u8]) -> bool {
         unsafe {
             (self.fns.ctx_set)(self.ctx);
+            if let Some(upload) = &mut self.upload {
+                return upload.copy(&self.fns, self.stream, dst, src);
+            }
             self.copy_to_device(dst, src.as_ptr().cast(), src.len())
         }
     }
@@ -1102,6 +1279,66 @@ impl CudaBackend {
         unsafe { self.launch(self.fn_quant_q8, nb, 32, &mut params) }
     }
 
+    // Fill only spare VRAM after allocating KV, graph slots and prefill.
+    // Prioritize Q6, whose 210-byte stride forces split loads on alternate blocks.
+    pub(crate) fn cache_decode_weights(&mut self, weights: &[(CuDevicePtr, &TensorView, usize)]) {
+        if std::env::var_os("VORTEX_CUDA_NO_REPACK").is_some() {
+            return;
+        }
+        // On Ampere the wider loads help small projections. Once a matrix
+        // streams from DRAM, the extra header bytes can outweigh the savings.
+        let all = std::env::var_os("VORTEX_CUDA_REPACK_ALL").is_some();
+        let available = self.available_vram();
+        let mut bytes = 0;
+        let mut entries = Vec::new();
+        for dtype in [DType::Q6_K, DType::Q4_K] {
+            for &(src, w, rows) in weights {
+                let cols = w.cols();
+                if w.dtype() != dtype || rows == 0 || cols == 0 || !cols.is_multiple_of(512)
+                    || !src.is_multiple_of(16) || src == 0 || cols > u32::MAX as usize
+                {
+                    continue;
+                }
+                let blocks = cols / 256;
+                let Some(count) = blocks.checked_mul(rows).filter(|&n| n <= u32::MAX as usize) else {
+                    continue;
+                };
+                let q6 = dtype == DType::Q6_K;
+                let Some(size) = count.checked_mul(if q6 { 212 } else { 148 })
+                    .and_then(|n| n.checked_next_multiple_of(128)) else { continue };
+                if (all || size <= 4 * 1024 * 1024) && size <= available - bytes {
+                    entries.push(((src, rows, cols, q6), bytes));
+                    bytes += size;
+                }
+            }
+        }
+        if bytes == 0 { return; }
+        let Some(arena) = self.alloc_dev(bytes) else { return };
+        let ok = entries.iter().all(|&((src, rows, cols, q6), offset)| {
+            let blocks = (cols / 256) as u32;
+            let grid = (rows as u32) * blocks.div_ceil(16);
+            self.launch_mixed(self.fn_pack_decode, grid, 128,
+                [arena + offset as u64, src], [blocks, rows as u32, u32::from(q6)])
+        });
+        if !self.synchronize() || !ok {
+            self.free_dev(arena, bytes);
+            return;
+        }
+        if self.debug {
+            eprintln!("CUDA decode cache: {} matrices, {} MiB", entries.len(), bytes >> 20);
+        }
+        for (key, offset) in entries {
+            self.decode_cache.insert(key, arena + offset as u64);
+        }
+    }
+
+    fn decode_weight(&self, src: u64, dtype: DType, rows: usize, cols: usize) -> Option<u64> {
+        if !matches!(dtype, DType::Q4_K | DType::Q6_K) {
+            return None;
+        }
+        self.decode_cache.get(&(src, rows, cols, dtype == DType::Q6_K)).copied()
+    }
+
     pub fn launch_gemv_dev(
         &self,
         d_out: CuDevicePtr,
@@ -1151,7 +1388,11 @@ impl CudaBackend {
             }
             let use_q8 = Self::gemv_uses_q8(dtype);
             let unaligned_q4k = dtype == DType::Q4_K && (!d_w.is_multiple_of(16) || !d_x_q8.is_multiple_of(8));
+            let packed = self.decode_weight(d_w, dtype, rows, cols).filter(|_| !unaligned_q4k);
+            if let Some(ptr) = packed { w = ptr; }
             let f = match dtype {
+                DType::Q4_K if packed.is_some() => self.fn_packed_q4,
+                DType::Q6_K if packed.is_some() => self.fn_packed_q6,
                 DType::F32 => self.fn_f32,
                 DType::F16 => self.fn_f16,
                 DType::BF16 => self.fn_bf16,
@@ -1185,6 +1426,11 @@ impl CudaBackend {
             ];
             let (rows_per_cta, threads) = match dtype {
                 DType::Q4_K if unaligned_q4k => (16, 128),
+                // On Ampere, 48 resident warps can leave a short second wave
+                // of long rows. Two-warp CTAs spread these over two fuller waves.
+                DType::Q4_K | DType::Q6_K
+                    if cols >= 4096 && rows > 48 * self.multiprocessors
+                        && rows <= 64 * self.multiprocessors => (2, 64),
                 DType::Q4_K | DType::Q5_K | DType::Q6_K if rows >= 65_536 && cols > 768 => (8, 256),
                 DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::Q8_0 => (4, 128),
                 _ => (1, 32),
@@ -1279,8 +1525,15 @@ impl CudaBackend {
         xq: CuDevicePtr,
     ) -> bool {
         let [q, k, _] = tensors;
+        let mut weights = weights;
         let mask = tensors.iter().enumerate().fold(0u32, |mask, (i, w)| {
-            mask | (match w.dtype() { DType::Q6_K => 1, DType::Q5_K => 2, _ => 0 } << (2 * i))
+            let format = if let Some(ptr) = self.decode_weight(weights[i], w.dtype(), w.rows(), w.cols()) {
+                weights[i] = ptr;
+                if w.dtype() == DType::Q6_K { 4 } else { 3 }
+            } else {
+                match w.dtype() { DType::Q6_K => 1, DType::Q5_K => 2, _ => 0 }
+            };
+            mask | (format << (3 * i))
         });
         let [q_out, k_out, v_out] = outputs;
         let [wq, wk, wv] = weights;
@@ -1327,8 +1580,19 @@ impl CudaBackend {
         unsafe { self.launch(self.fn_quant_q8_batch, (n / 32) * batch, 32, &mut params) }
     }
 
+    // Skip the SM80 PTX module entirely for decode-only and unsupported
+    // projections. Resolve it once, before packing or graph capture.
+    fn tensor_kernels(&self) -> Option<&TensorCoreKernels> {
+        self.tensor_cores.get_or_init(|| unsafe {
+            if (self.fns.ctx_set)(self.ctx) != CUDA_SUCCESS {
+                return None;
+            }
+            TensorCoreKernels::load(&self.fns)
+        }).as_ref()
+    }
+
     pub(crate) fn has_tensor_cores(&self) -> bool {
-        self.tensor_cores.is_some()
+        self.tensor_kernels().is_some()
     }
 
     pub(crate) fn supports_prefill_matrix(dtype: DType, cols: usize, mma: bool) -> bool {
@@ -1370,21 +1634,41 @@ impl CudaBackend {
         }
     }
 
+    fn direct_mma(&self, dtype: DType, rows: u32) -> bool {
+        self.tensor_kernels().is_some_and(|k| !k.fp32_accum)
+            && matches!(dtype, DType::Q4_K | DType::Q6_K)
+            && rows.is_multiple_of(64)
+    }
+
     pub(crate) fn pack_tensor_weight(
+        &self,
+        dst: CuDevicePtr,
+        src: CuDevicePtr,
+        dtype: DType,
+        rows: u32,
+        cols: u32,
+    ) -> bool {
+        self.pack_tensor_rows(dst, src, dtype, rows, cols, rows)
+    }
+
+    fn pack_tensor_rows(
         &self,
         mut dst: CuDevicePtr,
         mut src: CuDevicePtr,
         dtype: DType,
         mut rows: u32,
         mut cols: u32,
+        full_rows: u32,
     ) -> bool {
-        let Some(kernels) = &self.tensor_cores else {
+        let Some(kernels) = self.tensor_kernels() else {
             return false;
         };
         if rows == 0 || !Self::supports_prefill_matrix(dtype, cols as usize, true) {
             return false;
         }
-        let mut format = Self::tensor_weight_format(dtype);
+        // Rolling chunks must use the same precision as the complete matrix.
+        let mut format = Self::tensor_weight_format(dtype)
+            | (u32::from(self.direct_mma(dtype, full_rows)) << 2);
         let mut params = [
             (&mut dst as *mut u64).cast(),
             (&mut src as *mut u64).cast(),
@@ -1410,7 +1694,7 @@ impl CudaBackend {
         mut stride: u32,
         tokens: u32,
     ) -> bool {
-        let Some(kernels) = &self.tensor_cores else {
+        let Some(kernels) = self.tensor_kernels() else {
             return false;
         };
         let mut total = cols * tokens;
@@ -1431,7 +1715,7 @@ impl CudaBackend {
         mut channels: u32,
         batch: u32,
     ) -> bool {
-        let Some(kernels) = &self.tensor_cores else {
+        let Some(kernels) = self.tensor_kernels() else {
             return false;
         };
         let mut total = channels * batch;
@@ -1445,6 +1729,10 @@ impl CudaBackend {
     }
 
     pub(crate) fn free_dev(&mut self, ptr: CuDevicePtr, bytes: usize) {
+        // Failed suballocations are reclaimed with the arena on reset.
+        if !self.resident_allocs.contains(&(ptr, bytes)) {
+            return;
+        }
         if unsafe { self.fns.free(ptr) } == CUDA_SUCCESS {
             self.used_vram -= bytes;
             self.resident_allocs.retain(|&(allocated, _)| allocated != ptr);
@@ -1484,10 +1772,26 @@ impl CudaBackend {
         splits.min((cols / 64).max(1))
     }
 
+    // Direct GEMM uses four warps per 64 rows. A single token tile of
+    // Q/K/V can otherwise leave SMs idle, especially for grouped queries.
+    fn direct_gemm_splits(&self, rows: usize, cols: usize, tokens: usize) -> usize {
+        let splits = self.tensor_gemm_splits(rows, cols, tokens);
+        if tokens <= Self::TENSOR_GEMM_TOKEN_TILE && cols >= 2048 && rows < 8192 {
+            let waves = (3 * self.multiprocessors).div_ceil(rows.div_ceil(64));
+            splits.max(waves.min(8).min(cols / 64))
+        } else {
+            splits
+        }
+    }
+
     pub(crate) fn tensor_gemm_scratch_bytes(&self, rows: usize, cols: usize, capacity: usize) -> usize {
         (1..=capacity.min(Self::TENSOR_GEMM_NO_SPLIT_TOKENS - 1))
             .map(|tokens| {
-                let splits = self.tensor_gemm_splits(rows, cols, tokens);
+                let splits = if rows != 0 && rows.is_multiple_of(64) {
+                    self.direct_gemm_splits(rows, cols, tokens)
+                } else {
+                    self.tensor_gemm_splits(rows, cols, tokens)
+                };
                 if splits > 1 { rows * tokens * splits * 4 } else { 0 }
             })
             .max()
@@ -1508,7 +1812,7 @@ impl CudaBackend {
         residual: bool,
     ) -> bool {
         self.launch_tensor_gemm_rows(
-            out, scratch, weights, dtype, rows, rows, cols, input, tokens, bias, residual,
+            out, scratch, weights, dtype, rows, rows, cols, input, tokens, bias, residual, false,
         )
     }
 
@@ -1574,11 +1878,32 @@ impl CudaBackend {
             let len = chunk_rows.min(rows as usize - start) as u32;
             let offset = start as u64 * 4;
             let bias = if bias == 0 { 0 } else { bias + offset };
-            self.pack_tensor_weight(packed, weights + (start * row_bytes) as u64, dtype, len, cols)
+            self.pack_tensor_rows(packed, weights + (start * row_bytes) as u64, dtype, len, cols, rows)
                 && self.launch_tensor_gemm_rows(
-                    out + offset, split_scratch, packed, dtype, len, rows, cols, input, tokens, bias, residual,
+                    out + offset, split_scratch, packed, dtype, len, rows, cols, input, tokens, bias, residual, false,
                 )
         })
+    }
+
+    pub(crate) fn can_fuse_silu(&self, dtype: DType, rows: u32) -> bool {
+        rows >= 8192 && self.direct_mma(dtype, rows)
+    }
+
+    pub(crate) fn launch_gate_up_silu(
+        &self,
+        out: CuDevicePtr,
+        packed: CuDevicePtr,
+        dtype: DType,
+        rows: u32,
+        cols: u32,
+        input: CuDevicePtr,
+        tokens: u32,
+    ) -> bool {
+        // Output and input must be separate since all CTAs reuse the input.
+        self.can_fuse_silu(dtype, rows) && packed != 0 && out != input
+            && self.launch_tensor_gemm_rows(
+                out, 0, packed, dtype, rows, rows / 2, cols, input, tokens, 0, false, true,
+            )
     }
 
     fn launch_tensor_gemm_rows(
@@ -1594,8 +1919,9 @@ impl CudaBackend {
         mut tokens: u32,
         mut bias: CuDevicePtr,
         residual: bool,
+        gated: bool,
     ) -> bool {
-        let Some(kernels) = &self.tensor_cores else {
+        let Some(kernels) = self.tensor_kernels() else {
             return false;
         };
         if !Self::supports_prefill_matrix(dtype, cols as usize, true)
@@ -1608,8 +1934,14 @@ impl CudaBackend {
         if out_stride.checked_mul(tokens).is_none() || cols.checked_mul(tokens).is_none() {
             return false;
         }
-        let mut splits =
-            self.tensor_gemm_splits(out_stride as usize, cols as usize, tokens as usize) as u32;
+        let direct = self.direct_mma(dtype, if gated { rows } else { out_stride });
+        let mut splits = if gated {
+            1
+        } else if direct {
+            self.direct_gemm_splits(out_stride as usize, cols as usize, tokens as usize) as u32
+        } else {
+            self.tensor_gemm_splits(out_stride as usize, cols as usize, tokens as usize) as u32
+        };
         let reduce = splits > 1;
         if reduce && scratch == 0 {
             return false;
@@ -1623,7 +1955,12 @@ impl CudaBackend {
         // A staged weight tile holds 32 FP16 values per row. Two
         // 64-token activation tiles fit in the remaining 8 KiB.
         let mut subtiles = if cols >= 4096 && out_stride <= 4096 { 1 } else { 2 };
-        let shared_bytes = tile_rows * 64 * subtiles + 8192;
+        let (kernel, tile_rows, threads, shared_bytes) = if direct {
+            subtiles = u32::from(gated);
+            (kernels.direct, 64, 128, 8192)
+        } else {
+            (kernels.gemm, tile_rows, 4 * tile_rows, tile_rows * 64 * subtiles + 8192)
+        };
         let mut params = [
             (&mut dst as *mut u64).cast(),
             (&mut weights as *mut u64).cast(),
@@ -1637,9 +1974,15 @@ impl CudaBackend {
             (&mut gemm_residual as *mut u32).cast(),
             (&mut dst_stride as *mut u32).cast(),
         ];
-        let grid = [rows.div_ceil(tile_rows), tokens.div_ceil(Self::TENSOR_GEMM_TOKEN_TILE as u32), splits];
+        let row_tiles = rows.div_ceil(tile_rows);
+        let token_tiles = tokens.div_ceil(Self::TENSOR_GEMM_TOKEN_TILE as u32);
+        let grid = if direct {
+            [token_tiles, row_tiles, splits]
+        } else {
+            [row_tiles, token_tiles, splits]
+        };
         if !unsafe {
-            self.launch_grid_shared(kernels.gemm, grid, 4 * tile_rows, shared_bytes, &mut params)
+            self.launch_grid_shared(kernel, grid, threads, shared_bytes, &mut params)
         } {
             return false;
         }
@@ -1787,6 +2130,33 @@ impl CudaBackend {
         unsafe { self.launch(self.fn_silu_mul_q8, blocks, 32, &mut params) }
     }
 
+    pub(crate) fn launch_add_pos_emb(
+        &self, x: CuDevicePtr, table: CuDevicePtr, steps: CuDevicePtr,
+        width: u32, start: u32, rows: u32,
+    ) -> bool {
+        self.launch_mixed(self.fn_add_pos_emb, rows, 256, [x, table, steps], [width, start])
+    }
+
+    pub(crate) fn launch_layernorm(
+        &self, out: CuDevicePtr, x: CuDevicePtr, weight: CuDevicePtr, bias: CuDevicePtr,
+        width: u32, eps: f32, rows: u32,
+    ) -> bool {
+        self.launch_mixed(self.fn_layernorm, rows, 256,
+            [out, x, weight, bias], [width, eps.to_bits()])
+    }
+
+    pub(crate) fn launch_norm_q8_1(
+        &self, out: CuDevicePtr, q8: CuDevicePtr, x: CuDevicePtr, weight: CuDevicePtr,
+        layer_bias: Option<CuDevicePtr>, width: u32, eps: f32, rows: u32,
+    ) -> bool {
+        if let Some(bias) = layer_bias {
+            self.launch_layernorm(out, x, weight, bias, width, eps, rows)
+                && self.launch_quantize_q8_1_batch(q8, out, width, rows)
+        } else {
+            self.launch_rmsnorm_q8_1(out, q8, x, weight, width, eps, rows)
+        }
+    }
+
     pub fn launch_gelu(&self, x: CuDevicePtr, n: u32) -> bool {
         let mut xx = x;
         let mut nn = n;
@@ -1824,8 +2194,10 @@ impl CudaBackend {
     pub(crate) fn launch_delta(
         &self,
         mixed: CuDevicePtr,
+        split_gate: bool,
         beta_alpha: CuDevicePtr,
         out: CuDevicePtr,
+        out_q8: CuDevicePtr,
         conv: CuDevicePtr,
         conv_state: CuDevicePtr,
         state: CuDevicePtr,
@@ -1843,7 +2215,16 @@ impl CudaBackend {
         let qk = groups * dk;
         let inner = heads * dk;
         let channels = 2 * qk + inner;
-        let stride = channels + inner;
+        // Split projections write [batch, QKV] then [batch, Z] contiguously.
+        // A fused projection interleaves both bands in each token row.
+        let (stride, gate_offset, gate_stride) = if split_gate {
+            (channels, channels * batch, inner)
+        } else {
+            (channels + inner, channels, channels + inner)
+        };
+        // A warp owns one head. Only fuse quantization when no block
+        // straddles head boundaries.
+        let fused_q8 = if dk.is_multiple_of(32) { out_q8 } else { 0 };
         self.launch_mixed(self.fn_delta_conv, channels.div_ceil(128), 128,
             [mixed, conv, conv_state, step], [start, batch, channels, stride, taps])
             && self.launch_mixed(self.fn_delta_l2, batch * groups * 2, 32,
@@ -1851,7 +2232,9 @@ impl CudaBackend {
             && self.launch_mixed(self.fn_delta_update, heads * dk.div_ceil(16), 128,
                 [mixed, beta_alpha, out, state, params, step], [start, batch, dk, heads, groups, stride])
             && self.launch_mixed(self.fn_delta_gate, heads * batch, 32,
-                [out, mixed + u64::from(channels) * 4, norm], [dk, heads, stride, eps.to_bits()])
+                [out, mixed + u64::from(gate_offset) * 4, norm, fused_q8],
+                [dk, heads, gate_stride, eps.to_bits()])
+            && (out_q8 == 0 || fused_q8 != 0 || self.launch_quantize_q8_1(out_q8, out, inner * batch))
     }
 
     fn launch_mixed<const A: usize, const B: usize>(
@@ -1995,9 +2378,38 @@ impl CudaBackend {
         unsafe { self.launch(self.fn_kv_write_batch_f16, nhkv * batch, hd.max(32), &mut params) }
     }
 
+    pub(crate) fn launch_norm_rope_128(
+        &self,
+        qkv: [CuDevicePtr; 3],
+        norm: [CuDevicePtr; 2],
+        eps: f32,
+        cache: [CuDevicePtr; 2],
+        rope: [CuDevicePtr; 2],
+        step: CuDevicePtr,
+        pos: u32,
+        layer: u32,
+        nh: u32,
+        nkv: u32,
+        max_seq: u32,
+        rope_max: u32,
+        batch: u32,
+    ) -> bool {
+        let [q, k, v] = qkv;
+        let [qw, kw] = norm;
+        let offset = u64::from(layer) * u64::from(nkv) * u64::from(max_seq) * 256;
+        let mut wide = [q, k, v, qw, kw, cache[0] + offset, cache[1] + offset, rope[0], rope[1], step];
+        let mut narrow = [pos, nh, max_seq, rope_max, eps.to_bits()];
+        let mut args = [std::ptr::null_mut(); 15];
+        args[..10].copy_from_slice(&wide.each_mut().map(|p| (p as *mut u64).cast()));
+        args[10..].copy_from_slice(&narrow.each_mut().map(|p| (p as *mut u32).cast()));
+        unsafe { self.launch_grid(self.fn_norm_rope_128, [nh + nkv, batch, 1], 32, &mut args) }
+    }
+
     pub(crate) fn launch_rope_kv_write_f16(
         &self,
         qkv: [CuDevicePtr; 3],
+        norm: [CuDevicePtr; 2],
+        eps: f32,
         cache: [CuDevicePtr; 2],
         rope: [CuDevicePtr; 2],
         step: CuDevicePtr,
@@ -2011,6 +2423,16 @@ impl CudaBackend {
         rope_max: u32,
         neox: bool,
     ) -> bool {
+        let [q, k, _] = qkv;
+        let [qw, kw] = norm;
+        if hd == 128 && half == 64 && neox && qw != 0 && kw != 0 {
+            return self.launch_norm_rope_128(
+                qkv, norm, eps, cache, rope, step, pos, layer, nh, nkv, max_seq, rope_max, 1,
+            );
+        }
+        if !self.launch_qk_norm(q, qw, hd, eps, nh) || !self.launch_qk_norm(k, kw, hd, eps, nkv) {
+            return false;
+        }
         self.launch_rope_kv_write(
             qkv, cache, rope, step, pos, layer, nh, nkv, hd, max_seq, half, rope_max, neox, 0, 1,
         )
@@ -2052,6 +2474,17 @@ impl CudaBackend {
         unsafe { self.launch_grid(self.fn_rope_kv_write, [nh + nkv, batch, 1], hd.max(32), &mut params) }
     }
 
+    // Each of four CTAs writes its original strided warp states. The two
+    // padding words per warp keep the FP32 numerator vector aligned.
+    pub(crate) fn flash_scratch_bytes(heads: usize, hd: usize, capacity: usize) -> usize {
+        if capacity > 256 && (hd <= 128 || hd == 256) {
+            let floats = if hd == 256 { 8 * 260 } else { 16 * 132 };
+            heads * floats * size_of::<f32>()
+        } else {
+            0
+        }
+    }
+
     pub fn launch_flash_decode_f16(
         &self,
         out: CuDevicePtr,
@@ -2068,7 +2501,7 @@ impl CudaBackend {
         scale: f32,
     ) -> bool {
         self.launch_flash_decode_step_f16(
-            out, q, kc, vc, layer, start, seq, nh, nhkv, ms, hd, scale, 0, 0, 0,
+            out, q, kc, vc, layer, start, seq, nh, nhkv, ms, hd, scale, 0, 0, 0, 0,
         )
     }
 
@@ -2089,12 +2522,8 @@ impl CudaBackend {
         step: CuDevicePtr,
         window: u32,
         q8: CuDevicePtr,
+        scratch: CuDevicePtr,
     ) -> bool {
-        if hd == 256 {
-            return self.launch_flash_batch_f16(
-                out, q, [kc, vc], layer, seq.saturating_sub(1), nh, nhkv, ms, hd, scale, 1, window, 0, step,
-            );
-        }
         let mut o = out;
         let mut qq = q;
         let mut k = kc;
@@ -2110,6 +2539,19 @@ impl CudaBackend {
         let mut state = step;
         let mut win = window;
         let mut qq8 = q8;
+        // A captured graph must also accept a later, longer sequence.
+        let split = scratch != 0 && (window == 0 || window > 256)
+            && (step != 0 || seq.saturating_sub(start) > 256);
+        let mut partial = if split { scratch } else { 0 };
+        if hd == 256 {
+            // The wide kernel normally derives the window from the step. A
+            // direct launch may instead specify an explicit KV start offset.
+            let window = if step == 0 && start > 0 { seq.saturating_sub(start) } else { window };
+            return self.launch_flash_batch_f16(
+                out, q, [kc, vc], layer, seq.saturating_sub(1), nh, nhkv, ms, hd, scale,
+                1, window, 0, step, q8, partial, 0.0,
+            );
+        }
         let mut params = [
             (&mut o as *mut u64).cast::<c_void>(),
             (&mut qq as *mut u64).cast::<c_void>(),
@@ -2126,21 +2568,45 @@ impl CudaBackend {
             (&mut state as *mut u64).cast(),
             (&mut win as *mut u32).cast(),
             (&mut qq8 as *mut u64).cast(),
+            (&mut partial as *mut u64).cast(),
         ];
-        unsafe { self.launch(self.fn_flash_decode_f16, nh, 512, &mut params) }
+        self.launch_flash_ctas(self.fn_flash_decode_f16, nh, 512, split, &mut params)
+    }
+
+    fn launch_flash_ctas(
+        &self, kernel: CuFunction, heads: u32, threads: u32, split: bool, params: &mut [*mut c_void],
+    ) -> bool {
+        // Grid Y selects the producer or merge pass. Stream ordering makes
+        // the same scratch safe across layers and captured graph replays.
+        unsafe {
+            if split && !self.launch_grid(kernel, [heads, 4, 1], threads / 4, params) {
+                return false;
+            }
+            self.launch(kernel, heads, threads, params)
+        }
     }
 
     pub fn launch_flash_prefill_f16(&self, out: CuDevicePtr, q: CuDevicePtr, kc: CuDevicePtr, vc: CuDevicePtr, layer: u32, start: u32, nh: u32, nhkv: u32, ms: u32, hd: u32, scale: f32, batch: u32, window: u32) -> bool {
+        self.launch_flash_prefill_capped(out, q, kc, vc, layer, start, nh, nhkv, ms, hd, scale, batch, window, 0.0)
+    }
+
+    pub(crate) fn launch_flash_prefill_capped(
+        &self, out: CuDevicePtr, q: CuDevicePtr, kc: CuDevicePtr, vc: CuDevicePtr,
+        layer: u32, start: u32, nh: u32, nhkv: u32, ms: u32, hd: u32,
+        scale: f32, batch: u32, window: u32, cap: f32,
+    ) -> bool {
         if batch == 0 {
             return true;
         }
-        if let Some(kernels) = self.tensor_cores.as_ref().filter(|_| matches!(hd, 64 | 128 | 256)) {
+        if let Some(kernels) = self.tensor_kernels().filter(|_| matches!(hd, 64 | 128 | 256)) {
             let mut wide = [out, q, kc, vc];
             let mut narrow = [
                 layer, start, nh, nhkv, ms, hd,
-                (scale * std::f32::consts::LOG2_E).to_bits(), window, batch,
+                // A positive cap applies cap*tanh(score/cap) before exp2.
+                (if cap > 0.0 { scale / cap } else { scale * std::f32::consts::LOG2_E }).to_bits(),
+                window, batch, (cap * std::f32::consts::LOG2_E).to_bits(),
             ];
-            let mut params = [std::ptr::null_mut(); 13];
+            let mut params = [std::ptr::null_mut(); 14];
             params[..4].copy_from_slice(&wide.each_mut().map(|p| (p as *mut u64).cast()));
             params[4..].copy_from_slice(&narrow.each_mut().map(|p| (p as *mut u32).cast()));
             return unsafe {
@@ -2148,37 +2614,42 @@ impl CudaBackend {
                     kernels.flash_prefill,
                     [nh, batch.div_ceil(32), hd.div_ceil(128)],
                     64,
-                    32 * (2 * hd + hd.min(128)) * 2,
+                    32 * (hd + hd.min(128) + if hd == 256 { hd } else { 0 }) * 2,
                     &mut params,
                 )
             };
         }
-        self.launch_flash_batch_f16(out, q, [kc, vc], layer, start, nh, nhkv, ms, hd, scale, batch, window, 0, 0)
+        self.launch_flash_batch_f16(out, q, [kc, vc], layer, start, nh, nhkv, ms, hd, scale, batch, window, 0, 0, 0, 0, cap)
     }
 
     pub(crate) fn launch_flash_decode_batch_f16(
         &self, out: CuDevicePtr, q: CuDevicePtr, slots: CuDevicePtr, layer: u32,
         nh: u32, nhkv: u32, ms: u32, hd: u32, scale: f32, batch: u32, window: u32,
     ) -> bool {
-        self.launch_flash_batch_f16(out, q, [0; 2], layer, 0, nh, nhkv, ms, hd, scale, batch, window, slots, 0)
+        self.launch_flash_batch_f16(out, q, [0; 2], layer, 0, nh, nhkv, ms, hd, scale, batch, window, slots, 0, 0, 0, 0.0)
     }
 
     fn launch_flash_batch_f16(
         &self, out: CuDevicePtr, q: CuDevicePtr, cache: [CuDevicePtr; 2], layer: u32,
         start: u32, nh: u32, nhkv: u32, ms: u32, hd: u32, scale: f32, batch: u32,
         window: u32, mut slots: CuDevicePtr, mut step: CuDevicePtr,
+        mut q8: CuDevicePtr, mut partial: CuDevicePtr, cap: f32,
     ) -> bool {
         if batch == 0 {
             return true;
         }
         let mut wide = [out, q, cache[0], cache[1]];
         let mut narrow = [layer, start, nh, nhkv, ms, hd, (scale * std::f32::consts::LOG2_E).to_bits(), window];
-        let mut params = [std::ptr::null_mut(); 14];
+        let mut cap = cap * std::f32::consts::LOG2_E;
+        let mut params = [std::ptr::null_mut(); 17];
         params[..4].copy_from_slice(&wide.each_mut().map(|p| (p as *mut u64).cast()));
         params[4..12].copy_from_slice(&narrow.each_mut().map(|p| (p as *mut u32).cast()));
         params[12] = (&mut slots as *mut u64).cast();
         params[13] = (&mut step as *mut u64).cast();
-        unsafe { self.launch(self.fn_flash_decode_batch_f16, nh * batch, 256, &mut params) }
+        params[14] = (&mut q8 as *mut u64).cast();
+        params[15] = (&mut partial as *mut u64).cast();
+        params[16] = (&mut cap as *mut f32).cast();
+        self.launch_flash_ctas(self.fn_flash_decode_batch_f16, nh * batch, 256, partial != 0, &mut params)
     }
 
     pub fn launch_silu_mul_batch(&self, gate_up: CuDevicePtr, n: u32, batch: u32) -> bool {
@@ -2410,6 +2881,38 @@ impl CudaBackend {
         }
     }
 
+    /// Apply packed (token, count) penalty entries to a logits row in place.
+    pub(crate) fn launch_spec_penalty(
+        &self,
+        logits: CuDevicePtr,
+        entries: CuDevicePtr,
+        n: u32,
+        repeat_penalty: f32,
+        frequency_penalty: f32,
+        presence_penalty: f32,
+    ) -> bool {
+        if n == 0 {
+            return true;
+        }
+        unsafe {
+            let mut logits = logits;
+            let mut entries = entries;
+            let mut count = n;
+            let mut rp = repeat_penalty;
+            let mut fp = frequency_penalty;
+            let mut pp = presence_penalty;
+            let mut params = [
+                (&mut logits as *mut u64).cast(),
+                (&mut entries as *mut u64).cast(),
+                (&mut count as *mut u32).cast(),
+                (&mut rp as *mut f32).cast(),
+                (&mut fp as *mut f32).cast(),
+                (&mut pp as *mut f32).cast(),
+            ];
+            self.launch_grid(self.fn_spec_penalty, [count.div_ceil(256), 1, 1], 256, &mut params)
+        }
+    }
+
     unsafe fn launch_argmax_pass(
         &self,
         mut out: CuDevicePtr,
@@ -2457,10 +2960,22 @@ impl CudaBackend {
     }
 
     pub fn finish_logits(&self, dst: &mut [f32], logits: CuDevicePtr) -> bool {
-        unsafe {
-            (self.fns.ctx_sync)() == CUDA_SUCCESS
-                && self.fns.dtoh(dst.as_mut_ptr().cast(), logits, dst.len() * 4) == CUDA_SUCCESS
+        let sync = unsafe { (self.fns.ctx_sync)() };
+        let copy = if sync == CUDA_SUCCESS {
+            unsafe { self.fns.dtoh(dst.as_mut_ptr().cast(), logits, dst.len() * 4) }
+        } else {
+            sync
+        };
+        if sync != CUDA_SUCCESS || copy != CUDA_SUCCESS {
+            if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                eprintln!(
+                    "CUDA finish_logits failed: sync={sync} copy={copy} bytes={}",
+                    dst.len() * 4
+                );
+            }
+            return false;
         }
+        true
     }
 
     pub fn synchronize(&self) -> bool {
@@ -2654,19 +3169,13 @@ impl Drop for CudaBackend {
                 if let Some(graph) = self.decode_graph.take() {
                     graph.destroy(&self.fns, self.stream);
                 }
-                for (_, p) in self.weights.drain() {
-                    self.fns.free(p);
-                }
-                if self.d_x != 0 {
-                    self.fns.free(self.d_x);
-                }
-                if self.d_out != 0 {
-                    self.fns.free(self.d_out);
-                }
+                // The private context owns all device allocations, including
+                // arena subviews that cannot be individually freed.
+                self.finish_resident_upload();
                 if !self.stream.is_null() {
                     (self.fns.stream_destroy)(self.stream);
                 }
-                if let Some(kernels) = self.tensor_cores.take() {
+                if let Some(kernels) = self.tensor_cores.take().flatten() {
                     (self.fns.mod_unload)(kernels.module);
                 }
                 if !self.ops_mod.is_null() {
@@ -2726,11 +3235,95 @@ mod tests {
     }
 
     #[test]
+    fn delta_rms_silu_q8_matches_cpu() {
+        let Some(mut cuda) = test_cuda() else { return };
+        const DK: usize = 128;
+        const HEADS: usize = 3;
+        const EPS: f32 = 1e-6;
+        let width = DK * HEADS;
+        let norm: Vec<_> = (0..DK).map(|i| sample(i, 11)).collect();
+        let gate: Vec<_> = (0..width).map(|i| sample(i, 7)).collect();
+        let mut values: Vec<_> = (0..width).map(|i| sample(i, 19)).collect();
+        values[..32].fill(0.0);
+        let x = cuda.upload_f32_vec(&values).unwrap();
+        let z = cuda.upload_f32_vec(&gate).unwrap();
+        let w = cuda.upload_f32_vec(&norm).unwrap();
+        let q8 = cuda.alloc_dev(width / 32 * 40).unwrap();
+        assert!(cuda.launch_mixed(cuda.fn_delta_gate, HEADS as u32, 32,
+            [x, z, w, q8], [DK as u32, HEADS as u32, width as u32, EPS.to_bits()]));
+        for head in values.chunks_exact_mut(DK) {
+            crate::quant::rms_norm_in_place(head, &norm, EPS);
+        }
+        for (value, z) in values.iter_mut().zip(gate) {
+            *value *= z / (1.0 + (-z).exp());
+        }
+        check_q8(&download_q8(&cuda, q8, width), &values);
+    }
+
+    #[test]
+    fn resident_upload_roundtrip_and_reset() {
+        let Some(mut cuda) = test_cuda() else { return };
+        let used = cuda.vram_used();
+        assert!(cuda.tensor_cores.get().is_none_or(Option::is_none));
+        let values: Vec<f32> = (0..UploadStaging::CHUNK + 7).map(|i| sample(i, 8)).collect();
+        let bytes = values.len() * 4;
+        cuda.begin_resident_upload(bytes + 16, 1);
+        let first = cuda.upload_f32_vec(&[2.0]).unwrap();
+        let data = cuda.upload_f32_vec(&values).unwrap();
+        assert_ne!(data, first);
+        assert_eq!(data % 16, 0);
+        assert!(cuda.finish_resident_upload());
+        let mut actual = vec![0.0; values.len()];
+        assert!(cuda.finish_logits(&mut actual, data));
+        assert_eq!(actual, values);
+        cuda.reset_resident();
+        assert_eq!(cuda.vram_used(), used);
+
+        // A failed resident plan can leave a final copy pending.
+        cuda.begin_resident_upload(bytes, 1);
+        cuda.upload_f32_vec(&values).unwrap();
+        cuda.reset_resident();
+        assert_eq!(cuda.vram_used(), used);
+        assert!(cuda.upload.is_none() && cuda.resident_arena.is_none());
+    }
+
+    #[test]
+    fn add_residual_rmsnorm_q8_1_is_exact() {
+        let Some(mut cuda) = test_cuda() else { return };
+        for n in [160usize, 1536, 2560, 4096, 5632] {
+            let hidden: Vec<_> = (0..n).map(|i| sample(i, 3)).collect();
+            let delta: Vec<_> = (0..n).map(|i| sample(i, 4)).collect();
+            let sum: Vec<_> = hidden.iter().zip(&delta).map(|(&a, &b)| a + b).collect();
+            let x = cuda.upload_f32_vec(&hidden).unwrap();
+            let y = cuda.upload_f32_vec(&delta).unwrap();
+            let w = cuda.upload_f32_vec(&hidden).unwrap();
+            let reference = cuda.upload_f32_vec(&sum).unwrap();
+            let q8 = cuda.alloc_dev(n / 32 * 40).unwrap();
+            assert!(cuda.launch_add_residual(x, y, n as u32));
+            assert!(cuda.launch_rmsnorm_q8_1(y, q8, x, w, n as u32, 1e-6, 1));
+            let mut actual = vec![0.0; n];
+            assert!(cuda.finish_logits(&mut actual, x));
+            assert_eq!(actual, sum);
+            assert!(cuda.finish_logits(&mut actual, y));
+            let codes = download_q8(&cuda, q8, n);
+            // The single-CTA in-place path iterates over the output tiles.
+            assert!(cuda.launch_rmsnorm_q8_1(reference, q8, reference, w, n as u32, 1e-6, 1));
+            let mut expected = vec![0.0; n];
+            assert!(cuda.finish_logits(&mut expected, reference));
+            assert_eq!(actual, expected);
+            assert_eq!(codes, download_q8(&cuda, q8, n));
+        }
+    }
+
+    #[test]
     fn decode_rmsnorm_q8_matches_cpu() {
         let Some(mut cuda) = test_cuda() else { return };
         const EPS: f32 = 1e-6;
         let mut max_error = 0.0f32;
-        for (n, batch, in_place) in [(32, 1, false), (160, 2, true), (1536, 3, false)] {
+        for (n, batch, in_place) in [
+            (32, 1, false), (160, 2, true), (1536, 3, false),
+            (2048, 1, true), (2560, 1, false), (4096, 2, false),
+        ] {
             let input: Vec<_> = (0..n * batch)
                 .map(|i| {
                     if i < n && batch > 1 {
@@ -2754,7 +3347,9 @@ mod tests {
             assert!(cuda.finish_logits(&mut actual, out));
             let mut expected = Vec::with_capacity(actual.len());
             for values in input.chunks_exact(n) {
-                let ms = values.iter().map(|x| x * x).sum::<f32>() / n as f32;
+                // A serial f32 sum loses low bits on long rows.
+                let squares = values.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                let ms = (squares / n as f64) as f32;
                 expected.extend(
                     values
                         .iter()
@@ -2980,14 +3575,161 @@ mod tests {
     }
 
     #[test]
+    fn decode_norm_rope_matches_separate_kernels() {
+        let Some(mut cuda) = test_cuda() else { return };
+        let upload = |cuda: &mut CudaBackend, n, seed| {
+            let data: Vec<_> = (0..n).map(|i| sample(i, seed)).collect();
+            cuda.upload_f32_vec(&data).unwrap()
+        };
+        let norm = [upload(&mut cuda, 128, 1), upload(&mut cuda, 128, 2)];
+        let rope = [upload(&mut cuda, 192, 3), upload(&mut cuda, 192, 4)];
+        let step = cuda.alloc_dev(8).unwrap();
+        let eps = 1e-6;
+        // Include a graph step overriding the host position, a second
+        // layer, multiple KV heads and a position past the RoPE table.
+        for (pos, use_step) in [(0u32, false), (2, true), (3, true)] {
+            let state = if use_step {
+                assert!(cuda.htod_bytes(step + 4, &pos.to_le_bytes()));
+                step
+            } else {
+                0
+            };
+            let mut results = Vec::new();
+            for fused in [false, true] {
+                let qkv = [
+                    upload(&mut cuda, 4 * 128, 5),
+                    upload(&mut cuda, 2 * 128, 6),
+                    upload(&mut cuda, 2 * 128, 7),
+                ];
+                let cache = [0; 2].map(|_| cuda.upload_f32_vec(&[0.0; 1024]).unwrap());
+                if fused {
+                    assert!(cuda.launch_rope_kv_write_f16(
+                        qkv, norm, eps, cache, rope, state, 0, 1, 4, 2, 128, 4, 64, 3, true,
+                    ));
+                } else {
+                    assert!(cuda.launch_qk_norm(qkv[0], norm[0], 128, eps, 4));
+                    assert!(cuda.launch_qk_norm(qkv[1], norm[1], 128, eps, 2));
+                    assert!(cuda.launch_rope_kv_write(
+                        qkv, cache, rope, 0, pos, 1, 4, 2, 128, 4, 64, 3, true, 0, 1,
+                    ));
+                }
+                for (ptr, bytes) in [(qkv[0], 2048), (cache[0], 4096), (cache[1], 4096)] {
+                    let mut data = vec![0u8; bytes];
+                    assert!(cuda.synchronize());
+                    assert_eq!(unsafe { cuda.fns.dtoh(data.as_mut_ptr().cast(), ptr, bytes) }, CUDA_SUCCESS);
+                    results.push(data);
+                }
+            }
+            assert_eq!(results[..3], results[3..], "position {pos}");
+        }
+    }
+
+    #[test]
+    fn prefill_norm_rope_matches_separate_kernels() {
+        let Some(mut cuda) = test_cuda() else { return };
+        let upload = |cuda: &mut CudaBackend, n, seed| {
+            let data: Vec<_> = (0..n).map(|i| sample(i, seed)).collect();
+            cuda.upload_f32_vec(&data).unwrap()
+        };
+        let norm = [upload(&mut cuda, 128, 1), upload(&mut cuda, 128, 2)];
+        let rope = [upload(&mut cuda, 512, 3), upload(&mut cuda, 512, 4)];
+        let mut results = Vec::new();
+        for fused in [false, true] {
+            let qkv = [
+                upload(&mut cuda, 5 * 4 * 128, 5),
+                upload(&mut cuda, 5 * 2 * 128, 6),
+                upload(&mut cuda, 5 * 2 * 128, 7),
+            ];
+            let cache = [0; 2].map(|_| cuda.upload_f32_vec(&[0.0; 2048]).unwrap());
+            if fused {
+                assert!(cuda.launch_norm_rope_128(
+                    qkv, norm, 1e-6, cache, rope, 0, 2, 1, 4, 2, 8, 8, 5,
+                ));
+            } else {
+                for (i, heads) in [4, 2].into_iter().enumerate() {
+                    assert!(cuda.launch_qk_norm(qkv[i], norm[i], 128, 1e-6, 5 * heads));
+                    assert!(cuda.launch_rope_batch(qkv[i], rope[0], rope[1], heads, 128, 64, true, 2, 5));
+                }
+                assert!(cuda.launch_kv_write_batch_f16(
+                    cache[0], cache[1], qkv[1], qkv[2], 1, 2, 2, 8, 128, 5,
+                ));
+            }
+            for (ptr, count) in [(qkv[0], 5 * 4 * 128), (cache[0], 2048), (cache[1], 2048)] {
+                let mut data = vec![0; count];
+                assert!(cuda.read_tokens(&mut data, ptr));
+                results.push(data);
+            }
+        }
+        assert_eq!(results[..3], results[3..]);
+    }
+
+    #[test]
+    fn decode_cache_respects_vram_limit_and_fused_shape() {
+        use crate::types::TensorMeta;
+        let Some(mut cuda) = test_cuda() else { return };
+        let data = quantized_weights(DType::Q4_K, 6, 512, 1);
+        let src = cuda.alloc_dev(data.len()).unwrap();
+        assert!(cuda.htod_bytes(src, &data));
+        // Two three-row projections share one contiguous Gate+Up allocation.
+        let w = TensorView::new(TensorMeta {
+            name: String::new(), dims: vec![512, 3], dtype: DType::Q4_K, offset: 0,
+        }, Arc::new(data), 0, 3 * 2 * 144);
+        let projection = [(src, &w, 6)];
+        let used = cuda.vram_used();
+        let budget = cuda.vram_budget;
+        cuda.set_vram_limit(used);
+        cuda.cache_decode_weights(&projection);
+        assert!(cuda.decode_cache.is_empty());
+        assert_eq!(cuda.vram_used(), used);
+        cuda.vram_budget = budget;
+        cuda.cache_decode_weights(&projection);
+        assert!(cuda.decode_weight(src, w.dtype(), 3, 512).is_none());
+        assert_eq!(cuda.decode_weight(src, w.dtype(), 6, 512).is_some(),
+            std::env::var_os("VORTEX_CUDA_NO_REPACK").is_none());
+        cuda.reset_resident();
+        assert!(cuda.decode_cache.is_empty());
+    }
+
+    #[test]
     fn decode_fused_qkv_matches_cpu() {
+        check_decode_qkv(&[256, 512, 768, 1024, 1536, 2560, 4096, 8960, 9728], false);
+    }
+
+    #[test]
+    fn decode_qkv_exact_lattice_matches_cpu() {
+        check_decode_qkv(&[256, 512, 768, 1024, 1536, 2560, 4096, 9728], true);
+    }
+
+    fn check_decode_qkv(widths: &[usize], exact: bool) {
         use crate::types::TensorMeta;
         use std::sync::Arc;
         let Some(mut cuda) = test_cuda() else { return };
-        let rows = [37, 7, 7];
+        // Exercise both launch sizes and an incomplete final CTA without
+        // allocating a production-size matrix for every format combination.
+        let rows = if exact {
+            cuda.multiprocessors = 1;
+            [55, 7, 7]
+        } else {
+            [37, 7, 7]
+        };
         let mut max_error = 0.0f32;
-        for cols in [256, 768, 1536, 8960] {
-            let input: Vec<_> = (0..cols).map(|i| sample(i, 2)).collect();
+        for &cols in widths {
+            // Stride 17 rotates through all eight scales and both half-warps.
+            // At K <= 9728, even 18 groups * (127 + 31*2) * 4096 plus bias
+            // fits in 24 bits, so the reduction order cannot affect the result.
+            let input: Vec<_> = (0..cols)
+                .map(|i| {
+                    if !exact {
+                        sample(i, 2)
+                    } else if (i / 32) % 17 != 0 {
+                        0.0
+                    } else if i % 32 == 0 {
+                        127.0
+                    } else {
+                        (i * 7 % 5) as f32 - 2.0
+                    }
+                })
+                .collect();
             let x = cuda.upload_f32_vec(&input).unwrap();
             let q8 = cuda.alloc_dev(cols / 32 * 40).unwrap();
             assert!(cuda.launch_quantize_q8_1(q8, x, cols as u32));
@@ -3003,12 +3745,24 @@ mod tests {
 
             for dtypes in [
                 [DType::Q4_K; 3],
+                [DType::Q4_K, DType::Q4_K, DType::Q6_K],
                 [DType::Q4_K, DType::Q6_K, DType::Q6_K],
+                [DType::Q6_K, DType::Q4_K, DType::Q4_K],
                 [DType::Q5_K, DType::Q4_K, DType::Q6_K],
                 [DType::Q5_K; 3],
             ] {
                 let tensors = std::array::from_fn(|i| {
-                    let bytes = quantized_weights(dtypes[i], rows[i], cols, i);
+                    let mut bytes = quantized_weights(dtypes[i], rows[i], cols, i);
+                    if exact {
+                        for block in bytes.chunks_exact_mut(dtypes[i].type_bytes()) {
+                            // Both the scales and the bias are multiples of 1/128.
+                            if dtypes[i] == DType::Q6_K {
+                                block[208..].copy_from_slice(&0x2000u16.to_le_bytes());
+                            } else {
+                                block[..4].copy_from_slice(&[0, 0x20, 0, 0x20]);
+                            }
+                        }
+                    }
                     let len = bytes.len();
                     TensorView::new(
                         TensorMeta {
@@ -3032,14 +3786,36 @@ mod tests {
                 let b = biases.each_ref().map(|v| cuda.upload_f32_vec(v).unwrap());
                 assert!(CudaBackend::qkv_k_compatible(tensors.each_ref(), weights));
                 assert!(cuda.launch_qkv_k(out, weights, b, tensors.each_ref(), q8));
+                let mut reference = rows.map(|n| vec![0.0; n]);
                 for i in 0..3 {
+                    assert!(cuda.finish_logits(&mut reference[i], out[i]));
+                }
+                let projections = std::array::from_fn::<_, 3, _>(|i| (weights[i], &tensors[i], rows[i]));
+                cuda.cache_decode_weights(&projections);
+                assert!(cuda.launch_qkv_k(out, weights, b, tensors.each_ref(), q8));
+                for i in 0..3 {
+                    if cols.is_multiple_of(512) && dtypes[i] != DType::Q5_K
+                        && std::env::var_os("VORTEX_CUDA_NO_REPACK").is_none() {
+                        assert!(cuda.decode_weight(weights[i], dtypes[i], rows[i], cols).is_some());
+                    }
                     let mut fused = vec![0.0; rows[i]];
                     assert!(cuda.finish_logits(&mut fused, out[i]));
+                    assert!(reference[i].iter().zip(&fused).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "packed vs original K={cols} {:?}", dtypes[i]);
                     assert!(cuda.launch_gemv_dev(
                         out[i], weights[i], dtypes[i], rows[i], cols, x, q8, b[i]
                     ));
                     let mut single = vec![0.0; rows[i]];
                     assert!(cuda.finish_logits(&mut single, out[i]));
+                    assert_eq!(fused, single, "fused vs standalone {} K={cols}", dtypes[i].name());
+                    // Wo and Down update the residual in place. The bias read
+                    // must finish before the same warp writes this row.
+                    assert!(cuda.launch_gemv_dev(
+                        b[i], weights[i], dtypes[i], rows[i], cols, x, q8, b[i]
+                    ));
+                    let mut aliased = vec![0.0; rows[i]];
+                    assert!(cuda.finish_logits(&mut aliased, b[i]));
+                    assert_eq!(aliased, single);
                     let mut dequantized = vec![0.0; cols];
                     for (r, bytes) in tensors[i]
                         .data()
@@ -3054,6 +3830,9 @@ mod tests {
                             .sum::<f64>() as f32
                             + biases[i][r];
                         for got in [fused[r], single[r]] {
+                            if exact {
+                                assert_eq!(got, expected, "{} K={cols} row={r}", dtypes[i].name());
+                            }
                             let err = (got - expected).abs();
                             max_error = max_error.max(err);
                             assert!(err <= 3e-4 + expected.abs() * 2e-6, "{got} vs {expected}");
@@ -3160,9 +3939,10 @@ mod tests {
     fn flash_decode_fp16_q8_matches_cpu() {
         use crate::quant::{f16_to_f32_scalar, f32_to_f16_scalar};
         let Some(mut cuda) = test_cuda() else { return };
-        let (heads, kv_heads, max_seq) = (4, 2, 192);
+        let (heads, kv_heads, max_seq) = (4, 2, 1025);
+        let mut split_error = 0.0f32;
         let mut max_error = 0.0f32;
-        for head_dim in [64, 128] {
+        for head_dim in [64, 96, 128, 256] {
             let q: Vec<_> = (0..heads * head_dim).map(|i| sample(i, 1)).collect();
             let length = kv_heads * max_seq * head_dim;
             let k: Vec<_> = (0..length)
@@ -3182,7 +3962,12 @@ mod tests {
             let q8 = cuda.alloc_dev(q.len() / 32 * 40).unwrap();
             let step = cuda.alloc_dev(8).unwrap();
             let scale = (head_dim as f32).sqrt().recip();
-            for (seq, window, use_step) in [(1u32, 0, false), (128, 0, true), (181, 51, true)] {
+            let scratch = cuda.alloc_dev(CudaBackend::flash_scratch_bytes(heads, head_dim, max_seq)).unwrap();
+            for (seq, window, use_step) in [
+                (1u32, 0, false), (128, 0, true), (181, 51, true),
+                (256, 0, true), (257, 0, true), (513, 0, true), (1025, 0, true),
+                (1025, 309, true), (513, 0, false), (513, 257, false), (65, 0, true),
+            ] {
                 let start = if window == 0 { 0 } else { seq - window };
                 let state = if use_step {
                     let mut bytes = [0; 8];
@@ -3192,25 +3977,38 @@ mod tests {
                 } else {
                     0
                 };
-                assert!(cuda.launch_flash_decode_step_f16(
-                    out,
-                    d_q,
-                    d_k,
-                    d_v,
-                    0,
-                    if use_step { 0 } else { start },
-                    if use_step { 1 } else { seq },
-                    heads as u32,
-                    kv_heads as u32,
-                    max_seq as u32,
-                    head_dim as u32,
-                    scale,
-                    state,
-                    window,
-                    q8,
-                ));
+                let launch = |gpu: &CudaBackend, step| {
+                    gpu.launch_flash_decode_step_f16(
+                        out, d_q, d_k, d_v, 0,
+                        if use_step { 0 } else { start },
+                        if use_step { 1 } else { seq },
+                        heads as u32, kv_heads as u32, max_seq as u32, head_dim as u32,
+                        scale, step, window, q8, scratch,
+                    )
+                };
+                if head_dim == 128 && window == 0 && use_step && cuda.decode_graph.is_some() {
+                    // Replay the same captured launch across different KV lengths
+                    // and rewind it to a short prefix after the longest case.
+                    assert_eq!(cuda.launch_greedy_graph(1, seq - 1, |gpu, step| launch(gpu, step)), Some(true));
+                } else {
+                    assert!(launch(&cuda, state));
+                }
                 let mut actual = vec![0.0; q.len()];
                 assert!(cuda.finish_logits(&mut actual, out));
+                let fused = download_q8(&cuda, q8, actual.len());
+                assert!(cuda.launch_flash_decode_f16(
+                    out, d_q, d_k, d_v, 0, start, seq, heads as u32, kv_heads as u32,
+                    max_seq as u32, head_dim as u32, scale,
+                ));
+                let mut single = vec![0.0; q.len()];
+                assert!(cuda.finish_logits(&mut single, out));
+                assert!(cuda.launch_quantize_q8_1(q8, out, single.len() as u32));
+                assert_eq!(fused, download_q8(&cuda, q8, single.len()));
+                for (got, want) in actual.iter().zip(single) {
+                    let err = (got - want).abs();
+                    assert_eq!(got.to_bits(), want.to_bits(), "seq {seq}: {got} vs single CTA {want}");
+                    split_error = split_error.max(err);
+                }
                 let mut expected = vec![0.0; actual.len()];
                 for h in 0..heads {
                     let kv_head = h / (heads / kv_heads);
@@ -3244,10 +4042,10 @@ mod tests {
                         "head dim {head_dim}, seq {seq}: {got} vs {want}"
                     );
                 }
-                check_q8(&download_q8(&cuda, q8, q.len()), &expected);
+                check_q8(&fused, &expected);
             }
         }
-        eprintln!("Flash decode vs CPU max absolute error = {max_error:.8}");
+        eprintln!("Flash decode vs CPU {max_error:.9}, vs single CTA {split_error:.9}");
     }
 
     #[test]
@@ -3285,12 +4083,22 @@ mod tests {
                 &[(64, 0, 0), (65, 19, 1), (256, 37, 67), (257, 19, 0), (512, 75, 113)]
             };
             for &(batch, start, window) in cases {
-                assert!(cuda.launch_flash_prefill_f16(
+                let cap = if batch == 65 || batch == 256 { 0.25f32 } else { 0.0 };
+                assert!(cuda.launch_flash_prefill_capped(
                     d_out, d_q, d_k, d_v, layer as u32, start as u32, nh as u32, nhkv as u32,
-                    ms as u32, hd as u32, scale, batch as u32, window as u32,
+                    ms as u32, hd as u32, scale, batch as u32, window as u32, cap,
                 ));
                 let mut output = vec![0.0; batch * nh * hd];
                 assert!(cuda.finish_logits(&mut output, d_out));
+                assert!(cuda.launch_flash_batch_f16(
+                    d_out, d_q, [d_k, d_v], layer as u32, start as u32, nh as u32, nhkv as u32,
+                    ms as u32, hd as u32, scale, batch as u32, window as u32, 0, 0, 0, 0, cap,
+                ));
+                let mut scalar = vec![0.0; output.len()];
+                assert!(cuda.finish_logits(&mut scalar, d_out));
+                let diff = scalar.iter().zip(&output).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("MMA vs scalar hd={hd} batch={batch} cap={cap} max error={diff:.8}");
+                assert!(diff < 1e-3);
                 let mut scores = Vec::with_capacity(ms);
                 let mut expected = vec![0.0; hd];
                 for (token, (q, actual)) in query.chunks_exact(nh * hd)
@@ -3304,7 +4112,8 @@ mod tests {
                         let end = (kv_head * ms + end) * hd;
                         scores.clear();
                         scores.extend(k[begin..end].chunks_exact(hd).map(|k| {
-                            q.iter().zip(k).map(|(q, k)| q * k).sum::<f32>() * scale
+                            let score = q.iter().zip(k).map(|(q, k)| q * k).sum::<f32>() * scale;
+                            if cap > 0.0 { cap * (score / cap).tanh() } else { score }
                         }));
                         let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                         let mut sum = 0.0;
@@ -3319,7 +4128,7 @@ mod tests {
                         for (&got, want) in actual.iter().zip(&expected) {
                             let error = (got - want / sum).abs();
                             max_error = max_error.max(error);
-                            assert!(error < 2e-3, "hd={hd}, batch={batch}, token={token}, head={head}: error={error}");
+                            assert!(error < 1e-3, "hd={hd}, batch={batch}, token={token}, head={head}: error={error}");
                         }
                     }
                 }
@@ -3335,8 +4144,60 @@ mod tests {
     }
 
     #[test]
+    fn direct_mma_matches_cpu() {
+        let Some(mut cuda) = test_cuda().filter(|cuda| cuda.has_tensor_cores()) else {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "MMA unavailable");
+            return;
+        };
+        check_tensor_core_gemm(&mut cuda, 128, 512, &[5, 64, 65, 128]);
+    }
+
+    #[test]
+    fn fused_gate_up_matches_separate_silu() {
+        let Some(mut cuda) = test_cuda() else { return };
+        if !cuda.can_fuse_silu(DType::Q4_K, 8192) {
+            assert!(
+                std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none()
+                    || std::env::var_os("VORTEX_CUDA_FP32_ACCUM").is_some(),
+                "Direct MMA unavailable",
+            );
+            return;
+        }
+        // Exercise both halves of a full tile and a one-token tail.
+        let (rows, cols, batch) = (8192, 256, 65);
+        let input: Vec<_> = (0..cols * batch).map(|i| sample(i, 3)).collect();
+        let src = cuda.upload_f32_vec(&input).unwrap();
+        let half = cuda.alloc_dev(input.len() * 2).unwrap();
+        assert!(cuda.cast_tensor_input(half, src, cols as u32, cols as u32, batch as u32));
+        let separate = cuda.alloc_dev(rows * batch * 4).unwrap();
+        let expected = cuda.alloc_dev(rows * batch).unwrap();
+        let fused = cuda.alloc_dev(rows * batch).unwrap();
+        for dtype in [DType::Q4_K, DType::Q6_K] {
+            let weights = quantized_weights(dtype, rows, cols, 17);
+            let raw = cuda.alloc_dev(weights.len()).unwrap();
+            assert!(cuda.htod_bytes(raw, &weights));
+            let packed = cuda.alloc_dev(CudaBackend::tensor_weight_bytes(dtype, rows, cols)).unwrap();
+            assert!(cuda.pack_tensor_weight(packed, raw, dtype, rows as u32, cols as u32));
+            assert!(cuda.launch_tensor_gemm(
+                separate, 0, packed, dtype, rows as u32, cols as u32,
+                half, batch as u32, 0, false,
+            ));
+            assert!(cuda.launch_silu_mul_f16(expected, separate, rows as u32 / 2, batch as u32));
+            assert!(cuda.launch_gate_up_silu(
+                fused, packed, dtype, rows as u32, cols as u32, half, batch as u32,
+            ));
+            let mut a = vec![0; rows * batch / 4];
+            let mut b = vec![0; a.len()];
+            assert!(cuda.read_tokens(&mut a, expected));
+            assert!(cuda.read_tokens(&mut b, fused));
+            assert!(a.iter().any(|&pair| pair != 0));
+            assert_eq!(a.iter().zip(&b).position(|(a, b)| a != b), None, "{dtype:?}");
+        }
+    }
+
+    #[test]
     fn tensor_core_gemm_matches_cpu() {
-        let Some(mut cuda) = CudaBackend::try_init().filter(|cuda| cuda.tensor_cores.is_some())
+        let Some(mut cuda) = CudaBackend::try_init().filter(|cuda| cuda.has_tensor_cores())
         else {
             assert!(
                 std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(),

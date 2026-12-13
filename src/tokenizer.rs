@@ -99,8 +99,9 @@ impl Tokenizer {
         let mut stop_ids = stop_token_ids(eos_id, &vocab);
         stop_ids.extend(token_id("tokenizer.ggml.eot_token_id"));
         if chat_template == ChatTemplate::PlamoTranslate {
+            stop_ids.extend(token_id("tokenizer.ggml.eom_token_id"));
             stop_ids.extend(
-                ["<|plamo:tag|>", "<|plamo:bos|>"]
+                ["<|plamo:tag|>", "<|plamo:bos|>", "<|plamo:eos|>", "<|plamo:file_separator|>"]
                     .into_iter()
                     .filter_map(|piece| token_to_id.get(piece.as_bytes()).copied()),
             );
@@ -162,6 +163,19 @@ impl Tokenizer {
         }
         self.encode_text(text, true, &mut out);
         out
+    }
+
+    /// CLI completions are raw unless a system message or a translation
+    /// template requires a structured prompt.
+    pub fn encode_prompt(&self, text: &str, system: &str) -> Vec<u32> {
+        let user = ChatMessage { role: ChatRole::User, content: text };
+        if !system.is_empty() {
+            self.encode_chat(&[ChatMessage { role: ChatRole::System, content: system }, user])
+        } else if self.chat_template == ChatTemplate::PlamoTranslate {
+            self.encode_chat(&[user])
+        } else {
+            self.encode(text, true)
+        }
     }
 
     pub fn encode_chat(&self, messages: &[ChatMessage<'_>]) -> Vec<u32> {
@@ -1027,7 +1041,10 @@ fn render_plamo_translation(messages: &[ChatMessage<'_>]) -> ChatPrompt {
     const VAL: &str = "<|plamo:val|>";
     let mut prompt = ChatPrompt::default();
     let latest = messages.iter().rfind(|m| m.role == ChatRole::User);
-    if let Some(raw) = latest.map(|m| m.content).filter(|m| m.starts_with(PREFIX)) {
+    if let Some(raw) = latest
+        .map(|m| m.content.strip_prefix("<|plamo:bos|>").unwrap_or(m.content))
+        .filter(|m| m.starts_with(PREFIX))
+    {
         prompt.text.push_str(raw);
         for marker in [TAG, MSG, KEY, VAL, "<|plamo:index|>", "<|plamo:item|>"] {
             prompt
@@ -1059,13 +1076,17 @@ fn render_plamo_translation(messages: &[ChatMessage<'_>]) -> ChatPrompt {
             context.push(message.content);
         }
     }
-    let output = |p: &mut ChatPrompt, lang: &str| {
+    // PFML auto mode labels the input language pair and leaves the
+    // output language to the model, including for mixed-language text.
+    let field = |p: &mut ChatPrompt, name: &str, lang: Option<&str>| {
         p.marker(TAG);
-        p.text.push_str("output");
-        p.marker(KEY);
-        p.text.push_str("lang");
-        p.marker(VAL);
-        p.text.push_str(lang);
+        p.text.push_str(name);
+        if let Some(lang) = lang {
+            p.marker(KEY);
+            p.text.push_str("lang");
+            p.marker(VAL);
+            p.text.push_str(lang);
+        }
         p.marker(MSG);
     };
     prompt.marker(TAG);
@@ -1078,24 +1099,16 @@ fn render_plamo_translation(messages: &[ChatMessage<'_>]) -> ChatPrompt {
         prompt.marker(MSG);
         prompt.text.push_str(&context.join("\n\n"));
     }
-    let mut lang = target.unwrap_or("ja");
     let mut awaiting_output = false;
     for message in messages {
         match message.role {
             ChatRole::User => {
-                let text = message.content;
-                let japanese = text
-                    .chars()
-                    .any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'));
-                lang = target.unwrap_or(if japanese { "en" } else { "ja" });
-                prompt.marker(TAG);
-                prompt.text.push_str("input");
-                prompt.marker(MSG);
-                prompt.text.push_str(text);
+                field(&mut prompt, "input", target.is_none().then_some("ja/en"));
+                prompt.text.push_str(message.content);
                 awaiting_output = true;
             }
             ChatRole::Assistant if awaiting_output => {
-                output(&mut prompt, lang);
+                field(&mut prompt, "output", target);
                 prompt.text.push_str(message.content);
                 awaiting_output = false;
             }
@@ -1103,7 +1116,7 @@ fn render_plamo_translation(messages: &[ChatMessage<'_>]) -> ChatPrompt {
         }
     }
     if awaiting_output {
-        output(&mut prompt, lang);
+        field(&mut prompt, "output", target);
     }
     prompt
 }
@@ -1348,7 +1361,7 @@ mod tests {
                 ModelArch::Plamo3,
                 "<|plamo:tag|>",
                 ChatTemplate::PlamoTranslate,
-                "output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>",
+                "output<|plamo:msg|>",
             ),
             (
                 ModelArch::Qwen35,
@@ -1365,6 +1378,43 @@ mod tests {
                 prompt.text
             );
         }
+    }
+
+    #[test]
+    fn plamo3_translation_uses_native_language_switch_and_one_bos() {
+        let pieces = [
+            "?", "<|plamo:bos|>", "<|plamo:tag|>", "<|plamo:msg|>", "<|plamo:key|>",
+            "<|plamo:val|>", "dataset", "translation", "input", "lang", "ja", "/", "en",
+            "Hello", "output",
+        ];
+        let vocab: Vec<_> = pieces.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let (byte_to_gpt2, gpt2_to_byte) = Tokenizer::init_gpt2_byte_tables();
+        let tok = Tokenizer {
+            token_to_id: vocab.iter().cloned().zip(0..).collect(),
+            scores: vec![-1.0; vocab.len()],
+            vocab,
+            merge_ranks: HashMap::new(),
+            max_merge_key_len: 0,
+            max_piece_chars: 16,
+            model_type: "plamo3".into(),
+            is_gpt2_bpe: false,
+            qwen_pretokenizer: false,
+            add_bos: true,
+            bos_id: 1,
+            eos_id: 1,
+            stop_ids: HashSet::from([1, 2]),
+            chat_template: ChatTemplate::PlamoTranslate,
+            byte_to_gpt2,
+            gpt2_to_byte,
+        };
+        let auto = tok.encode_prompt("Hello", "");
+        assert_eq!(auto, [1, 2, 6, 3, 7, 2, 8, 4, 9, 5, 10, 11, 12, 3, 13, 2, 14, 3]);
+        let formatted: String = auto[1..].iter().map(|&id| pieces[id as usize]).collect();
+        assert_eq!(tok.encode_prompt(&formatted, ""), auto);
+        assert_eq!(tok.encode_prompt(&format!("<|plamo:bos|>{formatted}"), ""), auto);
+        assert_eq!(tok.encode_prompt("Hello", "[plamo-translate] target_lang=ja"),
+                   [1, 2, 6, 3, 7, 2, 8, 3, 13, 2, 14, 4, 9, 5, 10, 3]);
+        assert_eq!(tok.encode("Hello", true), [1, 13]);
     }
 
     #[test]

@@ -347,6 +347,10 @@ impl LayerWeights {
     fn resident_weight_bytes(&self) -> usize {
         let vectors = [
             &self.attn_norm,
+            &self.attn_norm_bias,
+            &self.bo,
+            &self.ffn_norm_bias,
+            &self.ffn_down_bias,
             &self.wqkv_bias,
             &self.bq,
             &self.bk,
@@ -362,17 +366,17 @@ impl LayerWeights {
             + vectors.iter().map(|v| v.len() * 4).sum::<usize>()
     }
 
-    fn supports_resident(&self, opencl: bool) -> bool {
+    fn supports_resident(&self, opencl: bool, gpt2: bool) -> bool {
         let supports_dtype = if opencl {
             OpenClBackend::supports_dtype
         } else {
             CudaBackend::supports_dtype
         };
         self.moe.is_none()
-            && self.attn_norm_bias.is_empty()
-            && self.ffn_norm_bias.is_empty()
-            && self.bo.is_empty()
-            && self.ffn_down_bias.is_empty()
+            && (gpt2 && !opencl || self.attn_norm_bias.is_empty()
+                && self.ffn_norm_bias.is_empty()
+                && self.bo.is_empty()
+                && self.ffn_down_bias.is_empty())
             && (!opencl || self.ffn_gate.is_some())
             && self.matrices().all(|w| supports_dtype(w.dtype()))
     }
@@ -411,13 +415,17 @@ pub fn gpu_resident_arch_supported(arch: ModelArch) -> bool {
     matches!(
         arch,
         ModelArch::Llama | ModelArch::Qwen2 | ModelArch::Qwen3 | ModelArch::Mistral | ModelArch::Phi3
-            | ModelArch::Plamo3 | ModelArch::Qwen35
+            | ModelArch::Plamo3 | ModelArch::Qwen35 | ModelArch::Gpt2
     )
 }
 
 #[derive(Default)]
 struct GpuResidentLayer {
     attn_norm: u64,
+    attn_norm_bias: Option<u64>,
+    bo: u64,
+    ffn_norm_bias: Option<u64>,
+    ffn_down_bias: u64,
     wqkv: u64,
     wqkv_bias: u64,
     wq: u64,
@@ -444,6 +452,7 @@ type CudaProjection<'a> = (u64, &'a TensorView, usize);
 
 struct CudaDeltaLayer {
     in_proj: u64,
+    gate: u64,
     beta_alpha: u64,
     conv: u64,
     conv_state: u64,
@@ -461,16 +470,30 @@ impl CudaDeltaLayer {
         mixed: u64,
         beta_alpha: u64,
         out: u64,
+        out_q8: u64,
         batch: u32,
         start: u32,
         step: u64,
     ) -> bool {
         cuda.launch_delta(
-            mixed, beta_alpha, out, self.conv, self.conv_state, self.state, self.params,
+            mixed, self.gate != 0, beta_alpha, out, out_q8,
+            self.conv, self.conv_state, self.state, self.params,
             self.norm, step, start, batch, cfg.ssm_state_size as u32,
             cfg.ssm_time_step_rank as u32, cfg.ssm_group_count as u32,
             cfg.ssm_conv_kernel as u32, cfg.norm_eps,
         )
+    }
+}
+
+impl RecurrentWeights {
+    // Both GGUF layouts use [beta; alpha] rows. A split pair is concatenated
+    // once on upload, so decode and prefill can use the same projection.
+    fn cuda_beta_alpha(&self) -> Option<(&TensorView, Option<&TensorView>)> {
+        if let Some(ba) = &self.beta_alpha {
+            Some((ba, None))
+        } else {
+            Some((self.beta.as_ref()?, Some(self.alpha.as_ref()?)))
+        }
     }
 }
 
@@ -498,8 +521,11 @@ impl GpuResidentLayer {
         };
         let (q, k, v, mixer_out, ba) = if let Some(delta) = &self.delta {
             let w = lw.cuda_delta()?;
-            (projection(delta.in_proj, &w.in_proj), None, None,
-                &w.out, Some(projection(delta.beta_alpha, w.beta_alpha.as_ref()?)))
+            let (ba, alpha) = w.cuda_beta_alpha()?;
+            let rows = ba.rows() + alpha.map_or(0, TensorView::rows);
+            // The K slot is free for the separate Z projection in a recurrent layer.
+            (projection(delta.in_proj, &w.in_proj), w.gate.as_ref().map(|g| projection(delta.gate, g)),
+                None, &w.out, Some((delta.beta_alpha, ba, rows)))
         } else if let Some(w) = &lw.wqkv {
             (projection(self.wqkv, w), None, None, &lw.wo, None)
         } else {
@@ -562,6 +588,9 @@ impl GpuPrefill {
             .map(|(gl, lw)| gl.batch_projections(lw, use_mma))
             .collect();
         let projections = projections?;
+        if use_mma && !cuda.has_tensor_cores() {
+            return None;
+        }
         let q_dim = config.n_head * config.head_dim;
         let kv_dim = config.n_head_kv * config.head_dim;
         let max_cols = config.n_embd.max(q_dim).max(config.n_ff).max(config.ssm_inner_size);
@@ -589,11 +618,14 @@ impl GpuPrefill {
                 0
             };
             // The rolling path uses dp4a for batched decode to avoid packing
-            // the weights again for every generation step.
+            // the weights again for every generation step. MMA models also
+            // run the speculative verify through the dp4a batch kernels (the
+            // single-token path's exact integer arithmetic), so the quantized
+            // activation buffer must cover verify rows at full width.
             let (quant_rows, quant_cols) = if rolling {
-                (decode_slots.min(8).next_multiple_of(4), max_cols)
+                (decode_slots.min(8).next_multiple_of(4).max(8), max_cols)
             } else if use_mma {
-                (decode_slots.next_multiple_of(4), config.n_embd)
+                (decode_slots.next_multiple_of(4).max(8), max_cols)
             } else {
                 (capacity, max_cols)
             };
@@ -741,17 +773,40 @@ impl GpuPrefill {
 fn cuda_mixed_width(cfg: &ModelConfig, layers: &[LayerWeights]) -> usize {
     let q_dim = cfg.n_head * cfg.head_dim;
     layers.iter().map(|layer| {
-        layer.cuda_delta().map(|w| w.in_proj.rows()).or_else(|| {
+        layer.cuda_delta().map(|w| w.in_proj.rows() + w.gate.as_ref().map_or(0, TensorView::rows)).or_else(|| {
             layer.wqkv.as_ref().map(TensorView::rows)
         }).or_else(|| layer.wq.as_ref().map(TensorView::rows).filter(|&rows| rows > q_dim))
             .unwrap_or(0)
     }).max().unwrap_or(0)
 }
 
+// Device workspace for speculative verification. One row per verified token
+// holds full-vocab logits, the reduced token id, argmax scratch, and packed
+// (token, count) penalty entries, so a whole draft block crosses PCIe only
+// as a [u32] id slice. The steps buffer feeds the decode-attention kernel
+// with one (token, position, cache) record per verified row.
+struct CudaSpecBatch {
+    rows: usize,
+    entry_cap: usize,
+    ids: u64,
+    logits: u64,
+    scratch: u64,
+    entries: u64,
+    steps: u64,
+    snap: u64,
+    snap_pos: usize,
+    /// Per-row recurrent state snapshots for the sequential greedy verify:
+    /// slot `j` holds the hybrid state as of row `j`'s start, so a partial
+    /// rejection can roll the recurrent state back without a replay.
+    row_snaps: u64,
+}
+
 struct GpuResidentState {
     max_seq: usize,
+    flash_partial: u64,
     prefill: Option<GpuPrefill>,
     decode_batch: Option<CudaDecodeBatch>,
+    spec: Option<CudaSpecBatch>,
     x: u64,
     xb: u64,
     xb2: u64,
@@ -772,6 +827,8 @@ struct GpuResidentState {
     rope_local: [u64; 2],
     delta_pos: usize,
     output_norm: u64,
+    output_norm_bias: Option<u64>,
+    pos_embd: u64,
     output_w: u64,
     tok_embd: u64,
     layers: Vec<GpuResidentLayer>,
@@ -855,6 +912,26 @@ struct CudaDecodeStep {
 enum CudaBatchAttention {
     Prefill { cache: [u64; 2], start: usize },
     Decode { steps: u64 },
+}
+
+/// Which rows of a batched pass need LM-head logits. Hybrid prefills can skip
+/// the final layer's projections entirely (`None`) or reduce them to the last
+/// row (`Last`); speculative verification needs every row (`All`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CudaBatchLogits {
+    None,
+    Last,
+    All,
+}
+
+impl From<bool> for CudaBatchLogits {
+    fn from(need_logits: bool) -> Self {
+        if need_logits {
+            Self::Last
+        } else {
+            Self::None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1187,7 +1264,9 @@ impl Transformer {
             } else {
                 None
             };
-            let wqkv = gguf.tensor_view_optional(&(p.clone() + "attn_qkv.weight"));
+            // Recurrent QKV is already owned by in_proj and has a different width
+            // from the full-attention QKV projection.
+            let wqkv = if attention { optional("attn_qkv.weight") } else { None };
             let (wq, wk, wv) = if attention && mla.is_none() && wqkv.is_none() {
                 (
                     Some(gguf.tensor_view(&(p.clone() + "attn_q.weight"))?),
@@ -1423,8 +1502,8 @@ impl Transformer {
         let cuda = out.backend.cuda_mut().is_some();
         let opencl = out.backend.opencl_mut().is_some();
         let budgeted = out.supports_resident_arch(opencl)
-            && ((cuda && out.layers[0].supports_resident(false))
-                || (opencl && out.layers[0].supports_resident(true)));
+            && ((cuda && out.layers[0].supports_resident(false, out.config.arch.is_gpt2()))
+                || (opencl && out.layers[0].supports_resident(true, false)));
         if specialized || budgeted || options.gpu_layers != GpuLayers::Auto {
             out.backend.use_cpu_projections();
         }
@@ -2051,12 +2130,15 @@ impl Transformer {
                 .map_or(1, |batch| batch.capacity);
             while offset < tokens.len() {
                 let batch = (tokens.len() - offset).min(capacity);
-                let batch = if capacity == 8 && batch < 8 { 1 } else { batch };
+                // Short GPT-2 prompts use the same activation quantization as decode.
+                // FP16 MMA can shift the first greedy choice on small Q8 models.
+                let single = batch < 8 && (capacity == 8 || self.config.arch.is_gpt2());
+                let batch = if single { 1 } else { batch };
                 let end = offset + batch;
                 let last = end == tokens.len();
                 let pos = start + offset;
                 let ok = if batch > 1 {
-                    self.prefill_cuda_batch(&tokens[offset..end], pos, kv, last)?
+                    self.prefill_cuda_batch(&tokens[offset..end], pos, kv, last, false)?
                 } else {
                     self.forward_gpu_resident(tokens[offset], pos, kv, last)?
                 };
@@ -2127,6 +2209,30 @@ impl Transformer {
 
     fn supports_resident_arch(&self, opencl: bool) -> bool {
         let cfg = &self.config;
+        if cfg.arch.is_gpt2() {
+            let n = cfg.n_embd;
+            let bias = |b: &[f32], len| b.is_empty() || b.len() == len;
+            return !opencl && n > 0 && n.is_multiple_of(32) && cfg.n_ff.is_multiple_of(32)
+                && cfg.n_head == cfg.n_head_kv && cfg.n_head * cfg.head_dim == n
+                && (1..=128).contains(&cfg.head_dim)
+                && self.output_bias.is_empty() && self.output_norm.len() == n
+                && bias(&self.output_norm_bias, n)
+                && self.pos_embd.as_ref().is_some_and(|p| {
+                    matches!(p.dtype(), DType::F32 | DType::F16 | DType::BF16)
+                        && p.cols() == n && p.rows() >= cfg.context_length
+                        && p.rows().checked_mul(n).is_some_and(|len| len <= u32::MAX as usize)
+                })
+                && self.layers.iter().all(|l| {
+                    l.wqkv.as_ref().is_some_and(|w| w.cols() == n && w.rows() == 3 * n)
+                        && l.wo.cols() == n && l.wo.rows() == n
+                        && l.ffn_gate.is_none() && l.ffn_up.rows() == cfg.n_ff && l.ffn_up.cols() == n
+                        && l.ffn_down.cols() == cfg.n_ff && l.ffn_down.rows() == n
+                        && l.attn_norm.len() == n && l.ffn_norm.len() == n
+                        && bias(&l.attn_norm_bias, n) && bias(&l.ffn_norm_bias, n)
+                        && bias(&l.wqkv_bias, 3 * n) && bias(&l.bo, n)
+                        && bias(&l.ffn_up_bias, cfg.n_ff) && bias(&l.ffn_down_bias, n)
+                });
+        }
         let specialized_cuda = !opencl && self.batch_specialized_cpu
             && self.output_bias.is_empty()
             && cfg.attn_logit_softcapping == 0.0
@@ -2145,15 +2251,25 @@ impl Transformer {
                             && heads > 0 && groups > 0 && heads.is_multiple_of(groups)
                             && inner == heads * dk
                             && (1..=4).contains(&cfg.ssm_conv_kernel)
-                            && weights.in_proj.rows() == channels + inner
+                            && weights.in_proj.cols() == cfg.n_embd
+                            && match &weights.gate {
+                                Some(gate) => weights.in_proj.rows() == channels
+                                    && gate.rows() == inner && gate.cols() == cfg.n_embd
+                                    && CudaBackend::supports_dtype(gate.dtype()),
+                                None => weights.in_proj.rows() == channels + inner,
+                            }
                             && weights.conv_by_tap.len() == channels * cfg.ssm_conv_kernel
                             && weights.conv_bias.is_empty()
                             && weights.a.len() == heads && weights.dt.len() == heads
                             && weights.norm.len() == dk
                             && weights.out.cols() == inner && weights.out.rows() == cfg.n_embd
-                            && weights.beta_alpha.as_ref().is_some_and(|ba| {
-                                ba.rows() == 2 * heads && ba.cols() == cfg.n_embd
-                                    && CudaBackend::supports_dtype(ba.dtype())
+                            && weights.cuda_beta_alpha().is_some_and(|(ba, alpha)| {
+                                ba.cols() == cfg.n_embd && CudaBackend::supports_dtype(ba.dtype())
+                                    && match alpha {
+                                        None => ba.rows() == 2 * heads,
+                                        Some(a) => ba.rows() == heads && a.rows() == heads
+                                            && a.cols() == cfg.n_embd && a.dtype() == ba.dtype(),
+                                    }
                             })
                             && CudaBackend::supports_dtype(weights.in_proj.dtype())
                             && CudaBackend::supports_dtype(weights.out.dtype())
@@ -2180,17 +2296,18 @@ impl Transformer {
             GpuLayers::Auto | GpuLayers::All => self.config.n_layer,
         };
         for layer in self.layers.iter().take(limit) {
-            if !layer.supports_resident(opencl) || layer.matrices().any(|w| w.n_bytes() > max_alloc)
+            if !layer.supports_resident(opencl, self.config.arch.is_gpt2()) || layer.matrices().any(|w| w.n_bytes() > max_alloc)
             {
                 break;
             }
             let delta_bytes = layer.cuda_delta().map_or(0, |w| {
                 let cfg = &self.config;
-                w.in_proj.n_bytes() + w.out.n_bytes()
-                    + w.beta_alpha.as_ref().map_or(0, TensorView::n_bytes)
+                let (ba, alpha) = w.cuda_beta_alpha().expect("validated DeltaNet projections");
+                w.in_proj.n_bytes() + w.out.n_bytes() + w.gate.as_ref().map_or(0, TensorView::n_bytes)
+                    + ba.n_bytes() + alpha.map_or(0, TensorView::n_bytes)
                     + 4 * (w.conv_by_tap.len() + w.dt.len() + w.a.len() + w.norm.len()
                         + cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size
-                        + (w.in_proj.rows() - cfg.ssm_inner_size) * (cfg.ssm_conv_kernel - 1))
+                        + (2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size) * (cfg.ssm_conv_kernel - 1))
             });
             layers.push(layer.resident_weight_bytes() + delta_bytes);
         }
@@ -2199,7 +2316,7 @@ impl Transformer {
         }
         let device_embedding = self.supports_device_embedding(max_alloc);
         let embedding_bytes = if device_embedding {
-            self.tok_embd.n_bytes()
+            self.tok_embd.n_bytes() + self.pos_embd.as_ref().map_or(0, |p| p.rows() * p.cols() * 4)
         } else {
             0
         };
@@ -2208,7 +2325,7 @@ impl Transformer {
         } else {
             CudaBackend::supports_dtype
         };
-        let output_bytes = (self.output_norm_bias.is_empty()
+        let output_bytes = ((self.output_norm_bias.is_empty() || self.config.arch.is_gpt2())
             && supports_dtype(self.output.dtype())
             && self.output.n_bytes() <= max_alloc)
             .then(|| {
@@ -2216,7 +2333,7 @@ impl Transformer {
                     && self.output.data().as_ptr() == self.tok_embd.data().as_ptr();
                 let weights = if shared { 0 } else { self.output.n_bytes() };
                 weights
-                    + self.output_norm.len() * 4
+                    + (self.output_norm.len() + self.output_norm_bias.len()) * 4
                     + self.config.vocab_size * 4
                     + if opencl {
                         4 + ARGMAX_GROUPS * 8
@@ -2243,7 +2360,7 @@ impl Transformer {
                 * ((2 * cfg.n_embd + 2 * q_dim + 2 * kv_dim + 3 * cfg.n_ff + fused_qkv_dim) * 4
                     + max_cols.div_ceil(32) * Q8_1_BYTES)
         } else {
-            (2 * cfg.n_embd + q_dim.max(cfg.n_embd) + q_dim + 2 * kv_dim + 2 * cfg.n_ff
+            (2 * cfg.n_embd + q_dim.max(cfg.n_embd).max(cfg.ssm_inner_size) + q_dim + 2 * kv_dim + 2 * cfg.n_ff
                 + cuda_mixed_width(cfg, &self.layers) + 2 * cfg.ssm_time_step_rank) * 4
                 + max_cols.div_ceil(32) * 40
         };
@@ -2278,7 +2395,7 @@ impl Transformer {
                         OPENCL_PREFILL_BATCH,
                     )
                 } else {
-                    0
+                    CudaBackend::flash_scratch_bytes(cfg.n_head, cfg.head_dim, ctx)
                 };
                 let extra_slots = if count == cfg.n_layer && output > 0 { batch_slots } else { 0 };
                 let batch_logits = CudaDecodeBatch::workspace_bytes(extra_slots, cfg.vocab_size);
@@ -2346,14 +2463,19 @@ impl Transformer {
         let kv_bytes = self.layers[..plan.layers].iter().filter(|l| l.cuda_delta().is_none()).count() * kv_dim * max_seq * 2;
         let mixed_width = cuda_mixed_width(&self.config, &self.layers[..plan.layers]);
         let full = plan.device_output;
+        let gpt2 = self.config.arch.is_gpt2();
         let rope_elements = max_seq * self.rope.half;
+        let flash_bytes = CudaBackend::flash_scratch_bytes(self.config.n_head, self.config.head_dim, max_seq);
+        cuda.begin_resident_upload(plan.bytes, plan.layers);
         let mut res = GpuResidentState {
             max_seq,
+            flash_partial: if flash_bytes == 0 { 0 } else { cuda.alloc_dev(flash_bytes)? },
             prefill: None,
             decode_batch: None,
+            spec: None,
             x: cuda.alloc_dev(self.config.n_embd * 4)?,
             xb: cuda.alloc_dev(self.config.n_embd * 4)?,
-            xb2: cuda.alloc_dev(q_dim.max(self.config.n_embd) * 4)?,
+            xb2: cuda.alloc_dev(q_dim.max(self.config.n_embd).max(self.config.ssm_inner_size) * 4)?,
             qkv: cuda.alloc_dev(mixed_width * 4)?,
             beta_alpha: cuda.alloc_dev(self.config.ssm_time_step_rank * 8)?,
             q: cuda.alloc_dev(q_dim * 4)?,
@@ -2389,6 +2511,12 @@ impl Transformer {
             } else {
                 0
             },
+            output_norm_bias: if full && gpt2 {
+                Some(cuda.upload_f32_vec(&self.output_norm_bias)?)
+            } else {
+                None
+            },
+            pos_embd: 0,
             output_w: if full {
                 cuda.get_or_upload_weight(&self.output)?
             } else {
@@ -2400,10 +2528,26 @@ impl Transformer {
         res.hb2 = res.hb + (self.config.n_ff * 4) as u64;
         if device_embedding {
             res.tok_embd = cuda.get_or_upload_weight(&self.tok_embd)?;
+            if let Some(position) = &self.pos_embd {
+                res.pos_embd = if position.dtype() == DType::F32 {
+                    cuda.get_or_upload_weight(position)?
+                } else {
+                    // Convert the learned table once, outside the captured decode graph.
+                    let mut table = vec![0.0; max_seq * position.cols()];
+                    for (pos, row) in table.chunks_exact_mut(position.cols()).enumerate() {
+                        lookup_row(position, pos, row).ok()?;
+                    }
+                    cuda.upload_f32_vec(&table)?
+                };
+            }
         }
         for lw in &self.layers[..plan.layers] {
             let mut gl = GpuResidentLayer {
                 attn_norm: cuda.upload_f32_vec(&lw.attn_norm)?,
+                attn_norm_bias: gpt2.then_some(cuda.upload_f32_vec(&lw.attn_norm_bias)?),
+                bo: cuda.upload_f32_vec(&lw.bo)?,
+                ffn_norm_bias: gpt2.then_some(cuda.upload_f32_vec(&lw.ffn_norm_bias)?),
+                ffn_down_bias: cuda.upload_f32_vec(&lw.ffn_down_bias)?,
                 wqkv: 0,
                 wqkv_bias: cuda.upload_f32_vec(&lw.wqkv_bias)?,
                 wq: 0,
@@ -2428,12 +2572,20 @@ impl Transformer {
                 let cfg = &self.config;
                 let heads = cfg.ssm_time_step_rank;
                 let dk = cfg.ssm_state_size;
-                let channels = w.in_proj.rows() - cfg.ssm_inner_size;
+                let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+                let (ba, alpha) = w.cuda_beta_alpha()?;
                 let mut params = w.dt.clone();
                 params.extend_from_slice(&w.a);
                 gl.delta = Some(CudaDeltaLayer {
                     in_proj: cuda.get_or_upload_weight(&w.in_proj)?,
-                    beta_alpha: cuda.get_or_upload_weight(w.beta_alpha.as_ref()?)?,
+                    gate: match &w.gate {
+                        Some(gate) => cuda.get_or_upload_weight(gate)?,
+                        None => 0,
+                    },
+                    beta_alpha: match alpha {
+                        Some(a) => cuda.upload_concat_weights2(ba, a)?,
+                        None => cuda.get_or_upload_weight(ba)?,
+                    },
                     conv: cuda.upload_f32_vec(&w.conv_by_tap)?,
                     conv_state: cuda.alloc_dev(channels * (cfg.ssm_conv_kernel - 1) * 4)?,
                     state: cuda.alloc_dev(heads * dk * dk * 4)?,
@@ -2465,16 +2617,20 @@ impl Transformer {
         res.k_cache = cuda.alloc_dev(kv_bytes)?;
         res.v_cache = cuda.alloc_dev(kv_bytes)?;
         let batch_slots = if self.config.specialized_cpu() { 0 } else { self.options.cuda_batch_slots.min(16) };
-        if batch_slots > 1 && device_embedding && self.rope.half > 0 {
+        let batch_embedding = device_embedding && (self.rope.half > 0 || res.pos_embd != 0);
+        if batch_slots > 1 && batch_embedding {
             res.decode_batch = CudaDecodeBatch::new(cuda, batch_slots, kv_bytes, self.config.vocab_size);
         }
+        if !cuda.finish_resident_upload() {
+            return None;
+        }
         let decode_slots = res.decode_batch.as_ref().map_or(0, |batch| batch.leases.len());
-        if device_embedding && self.rope.half > 0 && cuda.has_tensor_cores() {
+        if batch_embedding {
             res.prefill = GpuPrefill::try_init(
                 cuda, &mut res.layers, &self.layers, &self.config, decode_slots, true,
             );
         }
-        if device_embedding && self.rope.half > 0 && res.prefill.is_none() {
+        if batch_embedding && res.prefill.is_none() {
             res.prefill = GpuPrefill::try_init(
                 cuda, &mut res.layers, &self.layers, &self.config, decode_slots, false,
             );
@@ -2482,6 +2638,10 @@ impl Transformer {
         if self.config.specialized_cpu() && res.prefill.is_none() {
             return None;
         }
+        let projections: Vec<_> = res.layers.iter().zip(&self.layers)
+            .filter_map(|(gl, lw)| gl.batch_projections(lw, false))
+            .flatten().flatten().collect();
+        cuda.cache_decode_weights(&projections);
         Some(res)
     }
 
@@ -2497,7 +2657,7 @@ impl Transformer {
             return Ok(false);
         }
         self.prepare_resident_cache(kv)?;
-        self.prefill_cuda_batch(tokens, start_pos, kv, need_logits)
+        self.prefill_cuda_batch(tokens, start_pos, kv, need_logits, false)
     }
 
     fn prefill_cuda_batch(
@@ -2506,21 +2666,21 @@ impl Transformer {
         start_pos: usize,
         kv: &mut KvCache,
         need_logits: bool,
+        dp4a: bool,
     ) -> Result<bool> {
         let Some(end) = start_pos.checked_add(tokens.len()) else {
             return Ok(false);
         };
         if tokens.is_empty()
             || !self.gpu_resident_usable(end - 1, kv)
-            || end > self.rope.max_pos
-            || self.rope.half == 0
+            || (!self.config.arch.is_gpt2() && (end > self.rope.max_pos || self.rope.half == 0))
         {
             return Ok(false);
         }
         self.prepare_cuda_delta_prefix(kv, start_pos)?;
         let res = self.gpu_res.as_ref().expect("checked CUDA residency");
         let attention = CudaBatchAttention::Prefill { cache: res.cache_for(kv), start: start_pos };
-        let ok = self.enqueue_cuda_batch(tokens, attention, need_logits)?;
+        let ok = self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::from(need_logits), dp4a)?;
         self.record_cuda_delta_position(ok, end);
         if ok {
             for (i, &token) in tokens.iter().enumerate() {
@@ -2586,20 +2746,46 @@ impl Transformer {
         &self,
         tokens: &[u32],
         attention: CudaBatchAttention,
-        need_logits: bool,
+        logits: CudaBatchLogits,
+        dp4a: bool,
     ) -> Result<bool> {
         let Some(res) = &self.gpu_res else { return Ok(false) };
         let Some(work) = &res.prefill else { return Ok(false) };
         let decode = matches!(attention, CudaBatchAttention::Decode { .. });
         let capacity = if decode { work.decode_capacity() } else { work.capacity };
-        let tensor_cores = work.half != 0 && !(decode && work.d_mma_pack_scratch.is_some());
-        let padded = if decode { tokens.len().next_multiple_of(4) } else { tokens.len() };
+        // Speculative verification must reproduce the single-token greedy
+        // path's choices, and the single path runs dp4a gemv kernels whose
+        // exact integer arithmetic the f16 MMA path cannot match (measured
+        // 0.2-0.5 logit deviations, enough to flip near-tie decisions). The
+        // dp4a batch kernels only accept 4- or 8-row batches, so such passes
+        // are padded with duplicate rows; padded rows write garbage K/V
+        // beyond the logical cache length (overwritten before use) and their
+        // projections feed nothing: the recurrent-state enqueue below only
+        // advances the real rows.
+        let tensor_cores = work.half != 0
+            && !(decode && work.d_mma_pack_scratch.is_some())
+            && !dp4a;
+        let padded = if dp4a {
+            if tokens.len() <= 4 {
+                4
+            } else {
+                8
+            }
+        } else if decode {
+            tokens.len().next_multiple_of(4)
+        } else {
+            tokens.len()
+        };
         if tokens.is_empty() || padded > capacity
             || tokens.iter().any(|&t| t as usize >= self.tok_embd.rows())
         {
             return Ok(false);
         }
-        let batch = if decode && !tensor_cores { padded } else { tokens.len() } as u32;
+        let batch = if dp4a || decode && !tensor_cores {
+            padded
+        } else {
+            tokens.len()
+        } as u32;
         let Some(cuda) = self.backend.cuda() else {
             return Ok(false);
         };
@@ -2633,11 +2819,14 @@ impl Transformer {
                 cuda.launch_dp4a_gemm(out, weight, w.dtype(), rows, cols, work.q8, bias, rows_in_batch)
             }
         };
-        let rmsnorm = |weight, hidden, rows| {
-            if tensor_cores {
-                cuda.launch_rmsnorm_f16(work.half, hidden, weight, n_embd, eps, rows)
+        let norm = |weight, bias, hidden, rows| {
+            if !tensor_cores {
+                cuda.launch_norm_q8_1(work.norm, work.q8, hidden, weight, bias, n_embd, eps, rows)
+            } else if let Some(bias) = bias {
+                cuda.launch_layernorm(work.norm, hidden, weight, bias, n_embd, eps, rows)
+                    && cuda.cast_tensor_input(work.half, work.norm, n_embd, n_embd, rows)
             } else {
-                cuda.launch_rmsnorm_q8_1(work.norm, work.q8, hidden, weight, n_embd, eps, rows)
+                cuda.launch_rmsnorm_f16(work.half, hidden, weight, n_embd, eps, rows)
             }
         };
         let mut profile = match attention {
@@ -2657,6 +2846,13 @@ impl Transformer {
                 work.x, res.tok_embd, self.tok_embd.dtype(), n_embd, work.tokens, tokens,
             ),
         };
+        if res.pos_embd != 0 {
+            let (steps, start) = match attention {
+                CudaBatchAttention::Decode { steps } => (steps, 0),
+                CudaBatchAttention::Prefill { start, .. } => (0, start as u32),
+            };
+            ok = ok && cuda.launch_add_pos_emb(work.x, res.pos_embd, steps, n_embd, start, batch);
+        }
         mark("embed_batch");
 
         for (l, lw) in self.layers.iter().enumerate() {
@@ -2667,17 +2863,21 @@ impl Transformer {
             let cache_layer = lw.specialized.as_ref().map_or(l, |cpu| cpu.cache_layer) as u32;
             let window = self.config.layer_sliding_window(l) as u32;
             let (rope, rope_half) = self.cuda_layer_rope(res, window);
-            ok = ok && rmsnorm(gl.attn_norm, work.x, batch);
-            mark("rmsnorm");
+            ok = ok && norm(gl.attn_norm, gl.attn_norm_bias, work.x, batch);
+            mark(if res.pos_embd != 0 { "layernorm" } else { "rmsnorm" });
             if let Some(delta) = &gl.delta {
                 let (Some(ba), CudaBatchAttention::Prefill { start, .. }) = (ba, attention) else {
                     return Ok(false);
                 };
                 ok = ok
                     && gemm(work.mixed, q, q_packed, 0, false, work.norm, batch)
+                    && k.is_none_or(|gate| {
+                        let z = work.mixed + 4 * q.2 as u64 * u64::from(batch);
+                        gemm(z, gate, k_packed, 0, false, work.norm, batch)
+                    })
                     && gemm(work.beta_alpha, ba, ba_packed, 0, false, work.norm, batch)
                     && delta.enqueue(cuda, &self.config, work.mixed, work.beta_alpha,
-                        work.attn, batch, start as u32, 0);
+                        work.attn, 0, tokens.len() as u32, start as u32, 0);
             } else {
                 let fused = lw.wqkv.is_some();
                 let gated = q.2 == 2 * q_dim as usize && !fused;
@@ -2699,22 +2899,35 @@ impl Transformer {
                         batch * self.config.n_head as u32);
                 }
                 mark("qkv_gemm");
-                ok = ok
-                    && cuda.launch_qk_norm(work.q, gl.q_norm, hd, eps, batch * self.config.n_head as u32)
-                    && cuda.launch_qk_norm(work.k, gl.k_norm, hd, eps, batch * self.config.n_head_kv as u32);
                 let nh = self.config.n_head as u32;
                 let nkv = self.config.n_head_kv as u32;
+                let fuse_norm = !decode && tensor_cores && hd == 128 && rope_half == 64
+                    && neox && gl.q_norm != 0 && gl.k_norm != 0;
+                if !fuse_norm {
+                    ok = ok
+                        && cuda.launch_qk_norm(work.q, gl.q_norm, hd, eps, batch * nh)
+                        && cuda.launch_qk_norm(work.k, gl.k_norm, hd, eps, batch * nkv);
+                }
                 ok = ok && match attention {
                     CudaBatchAttention::Prefill { cache: [k, v], start } => {
                         let start = start as u32;
-                        cuda.launch_rope_batch(work.q, rope[0], rope[1], nh, hd, rope_half, neox, start, batch)
-                            && cuda.launch_rope_batch(work.k, rope[0], rope[1], nkv, hd, rope_half, neox, start, batch)
-                            && cuda.launch_kv_write_batch_f16(
-                                k, v, work.k, work.v, cache_layer, start, nkv, res.max_seq as u32, hd, batch,
-                            ) && cuda.launch_flash_prefill_f16(
-                                work.attn, work.q, k, v, cache_layer, start, nh, nkv,
-                                res.max_seq as u32, hd, scale, batch, window,
+                        let ms = res.max_seq as u32;
+                        let ready = if fuse_norm {
+                            cuda.launch_norm_rope_128(
+                                [work.q, work.k, work.v], [gl.q_norm, gl.k_norm], eps, [k, v],
+                                rope, 0, start, cache_layer, nh, nkv, ms, ms, batch,
                             )
+                        } else {
+                            cuda.launch_rope_batch(work.q, rope[0], rope[1], nh, hd, rope_half, neox, start, batch)
+                                && cuda.launch_rope_batch(work.k, rope[0], rope[1], nkv, hd, rope_half, neox, start, batch)
+                                && cuda.launch_kv_write_batch_f16(
+                                    k, v, work.k, work.v, cache_layer, start, nkv, ms, hd, batch,
+                                )
+                        };
+                        ready && cuda.launch_flash_prefill_capped(
+                            work.attn, work.q, k, v, cache_layer, start, nh, nkv,
+                            ms, hd, scale, batch, window, self.config.attn_logit_softcapping,
+                        )
                     }
                     CudaBatchAttention::Decode { steps } => {
                         cuda.launch_rope_kv_write_batch_f16(
@@ -2735,10 +2948,14 @@ impl Transformer {
             let mixer_width = wo.1.cols() as u32;
             let final_layer = tensor_cores && !decode && self.config.specialized_cpu()
                 && l + 1 == self.layers.len();
-            if final_layer && !need_logits {
+            if final_layer && logits == CudaBatchLogits::None {
                 return Ok(ok);
             }
-            let first = if final_layer { batch - 1 } else { 0 };
+            let first = if final_layer && logits == CudaBatchLogits::Last {
+                batch - 1
+            } else {
+                0
+            };
             let batch = batch - first;
             let hidden = work.x + u64::from(first * n_embd) * 4;
             let mixer = work.attn + u64::from(first * mixer_width) * 4;
@@ -2747,23 +2964,33 @@ impl Transformer {
             } else {
                 cuda.launch_quantize_q8_1_batch(work.q8, work.attn, mixer_width, batch)
             };
-            ok = ok && if tensor_cores && gl.post_attention_norm == 0 {
+            ok = ok && if tensor_cores && gl.post_attention_norm == 0 && gl.bo == 0 {
                 gemm(hidden, wo, wo_packed, 0, true, mixer, batch)
             } else {
-                gemm(work.norm, wo, wo_packed, 0, false, mixer, batch)
+                gemm(work.norm, wo, wo_packed, gl.bo, false, mixer, batch)
                     && cuda.launch_norm_add(hidden, work.norm, gl.post_attention_norm, n_embd, eps, batch)
             };
             mark("wo_gemm");
 
-            ok = ok && rmsnorm(gl.ffn_norm, hidden, batch);
-            mark("rmsnorm");
+            ok = ok && norm(gl.ffn_norm, gl.ffn_norm_bias, hidden, batch);
+            mark(if res.pos_embd != 0 { "layernorm" } else { "rmsnorm" });
             let gated = lw.ffn_gate.is_some() || lw.has_fused_gate_up();
             let bias = if lw.ffn_gate.is_some() { 0 } else { gl.ffn_up_bias };
-            ok = ok && gemm(work.ffn, up, up_packed, bias, false, work.norm, batch);
+            let fused_silu = tensor_cores && gated && up_packed != 0 && bias == 0
+                && up.2 == 2 * n_ff as usize && cuda.can_fuse_silu(up.1.dtype(), up.2 as u32);
+            ok = ok && if fused_silu {
+                cuda.launch_gate_up_silu(
+                    work.ffn, up_packed, up.1.dtype(), up.2 as u32, up.1.cols() as u32,
+                    work.half, batch,
+                )
+            } else {
+                gemm(work.ffn, up, up_packed, bias, false, work.norm, batch)
+            };
             mark("gate_up_gemm");
 
             ok = ok
                 && match (tensor_cores, gated) {
+                    (true, true) if fused_silu => true,
                     (true, true) => cuda.launch_silu_mul_f16(work.half, work.ffn, n_ff, batch),
                     (true, false) => {
                         cuda.launch_gelu(work.ffn, n_ff * batch)
@@ -2784,15 +3011,19 @@ impl Transformer {
                             && cuda.launch_quantize_q8_1_batch(work.q8, work.ffn, n_ff, batch)
                     }
                 };
-            mark("silu_mul");
+            mark(if gated { "silu_mul" } else { "gelu" });
             ok = ok
                 && if tensor_cores {
-                    if gl.post_ffw_norm == 0 {
-                        gemm(hidden, down, down_packed, 0, true, work.ffn, batch)
-                    } else {
-                        gemm(work.attn, down, down_packed, 0, false, work.ffn, batch)
-                            && cuda.launch_norm_add(hidden, work.attn, gl.post_ffw_norm, n_embd, eps, batch)
-                    }
+                    let residual = gl.post_ffw_norm == 0 && gl.ffn_down_bias == 0;
+                    let dst = if residual { hidden } else { work.attn };
+                    let input = if fused_silu { work.ffn } else { work.half };
+                    cuda.launch_tensor_gemm_with_pack(
+                        dst, work.split_k, down_packed, work.d_mma_pack_scratch, down.0,
+                        down.1.dtype(), down.2 as u32, down.1.cols() as u32, input,
+                        batch, gl.ffn_down_bias, residual,
+                    ) && (residual || cuda.launch_norm_add(
+                        hidden, work.attn, gl.post_ffw_norm, n_embd, eps, batch,
+                    ))
                 } else {
                     let down_input_stride = if gated { 2 * n_ff } else { n_ff };
                     let float_down = matches!(down.1.dtype(), DType::F32 | DType::F16 | DType::BF16);
@@ -2800,11 +3031,11 @@ impl Transformer {
                         (0..u64::from(batch)).all(|row| {
                             cuda.launch_gemv_dev(
                                 work.attn + row * u64::from(n_embd) * 4, down.0, down.1.dtype(),
-                                down.2, down.1.cols(), work.ffn + row * u64::from(down_input_stride) * 4, 0, 0,
+                                down.2, down.1.cols(), work.ffn + row * u64::from(down_input_stride) * 4, 0, gl.ffn_down_bias,
                             )
                         })
                     } else {
-                        gemm(work.attn, down, down_packed, 0, false, work.ffn, batch)
+                        gemm(work.attn, down, down_packed, gl.ffn_down_bias, false, work.ffn, batch)
                     };
                     projected && cuda.launch_norm_add(hidden, work.attn, gl.post_ffw_norm, n_embd, eps, batch)
                 };
@@ -2813,14 +3044,14 @@ impl Transformer {
                 return Ok(false);
             }
         }
-        if need_logits && !decode {
+        if logits != CudaBatchLogits::None && !decode {
             let last = work.x + (tokens.len() - 1) as u64 * u64::from(n_embd) * 4;
             ok =
-                ok && cuda.launch_rmsnorm_q8_1(
+                ok && cuda.launch_norm_q8_1(
                     res.xb,
                     res.x_q8,
                     last,
-                    res.output_norm,
+                    res.output_norm, res.output_norm_bias,
                     n_embd,
                     eps,
                     1,
@@ -2852,7 +3083,7 @@ impl Transformer {
         need_logits: bool,
     ) -> Result<bool> {
         self.prepare_resident_cache(kv)?;
-        self.forward_cuda_step(token, pos, kv, need_logits, false)
+        self.forward_cuda_step(token, pos, kv, need_logits, false, usize::MAX)
     }
 
     fn forward_cuda_step(
@@ -2862,10 +3093,12 @@ impl Transformer {
         kv: &mut KvCache,
         need_logits: bool,
         greedy: bool,
+        layer_limit: usize,
     ) -> Result<bool> {
         if token as usize >= self.tok_embd.rows() || !self.gpu_resident_usable(pos, kv) {
             return Ok(false);
         }
+        let layer_limit = layer_limit.min(self.layers.len());
         self.prepare_cuda_delta_prefix(kv, pos)?;
         let q_dim = self.config.n_head * self.config.head_dim;
         let kv_dim = self.config.n_head_kv * self.config.head_dim;
@@ -2896,12 +3129,12 @@ impl Transformer {
         let cache = res.cache_for(kv);
         let independent_slot = res.slot_cache(kv).is_some();
         // Event timing uses one directly enqueued token and one graph replay.
-        let mut profile = if greedy && pos == 127 {
+        let mut profile = if greedy && matches!(pos, 127 | 1024) {
             cuda.decode_profile(pos, 5 + 10 * self.layers.len())
         } else {
             None
         };
-        let mut graph_profile = if greedy && pos == 128 {
+        let mut graph_profile = if greedy && matches!(pos, 128 | 1025) {
             cuda.decode_profile(pos, 2)
         } else {
             None
@@ -2913,7 +3146,7 @@ impl Transformer {
         let need_logits = need_logits && res.output_w != 0;
         let mut enqueue = |cuda: &mut CudaBackend, step| {
             macro_rules! mark {
-                ($name:literal) => {
+                ($name:expr) => {
                     if let Some(p) = &mut profile {
                         p.mark($name);
                     }
@@ -2928,31 +3161,38 @@ impl Transformer {
                 1.0,
                 step,
             );
+            if res.pos_embd != 0 {
+                ok = ok && cuda.launch_add_pos_emb(res.x, res.pos_embd, step, n_embd, pos as u32, 1);
+            }
             mark!("embed");
-            for (l, (lw, gl)) in self.layers.iter().zip(&res.layers).enumerate() {
+            for (l, (lw, gl)) in self.layers.iter().zip(&res.layers).enumerate().take(layer_limit) {
                 ok = ok
-                    && cuda.launch_rmsnorm_q8_1(
+                    && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         res.x,
-                        gl.attn_norm,
+                        gl.attn_norm, gl.attn_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!("rmsnorm_q8_1");
+                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
                 let output = if let Some(delta) = &gl.delta {
                     let Some(w) = lw.cuda_delta() else { return false };
-                    let Some(ba) = &w.beta_alpha else { return false };
-                    let project = |out, weight, w: &TensorView| cuda.launch_gemv_dev(
-                        out, weight, w.dtype(), w.rows(), w.cols(), res.xb, res.x_q8, 0,
+                    let Some((ba, _)) = w.cuda_beta_alpha() else { return false };
+                    let project = |out, weight, w: &TensorView, rows| cuda.launch_gemv_dev(
+                        out, weight, w.dtype(), rows, w.cols(), res.xb, res.x_q8, 0,
                     );
-                    ok = ok && project(res.qkv, delta.in_proj, &w.in_proj)
-                        && project(res.beta_alpha, delta.beta_alpha, ba)
-                        && delta.enqueue(cuda, cfg, res.qkv, res.beta_alpha, res.xb2, 1, pos as u32, step);
-                    if CudaBackend::gemv_uses_q8(w.out.dtype()) {
-                        ok = ok && cuda.launch_quantize_q8_1(res.x_q8, res.xb2, w.out.cols() as u32);
-                    }
+                    let out_q8 = if CudaBackend::gemv_uses_q8(w.out.dtype()) { res.x_q8 } else { 0 };
+                    ok = ok && project(res.qkv, delta.in_proj, &w.in_proj, w.in_proj.rows())
+                        && w.gate.as_ref().is_none_or(|gate| {
+                            let z = res.qkv + 4 * w.in_proj.rows() as u64;
+                            project(z, delta.gate, gate, gate.rows())
+                        })
+                        && project(res.beta_alpha, delta.beta_alpha, ba, 2 * cfg.ssm_time_step_rank)
+                        && delta.enqueue(cuda, cfg, res.qkv, res.beta_alpha, res.xb2,
+                            out_q8, 1, pos as u32, step);
+                    mark!("delta");
                     &w.out
                 } else {
                     let (dq, dk, dv);
@@ -3025,9 +3265,6 @@ impl Transformer {
                         dk = res.k;
                         dv = res.v;
                     }
-                    ok = ok
-                        && cuda.launch_qk_norm(dq, gl.q_norm, hd as u32, eps, self.config.n_head as u32)
-                        && cuda.launch_qk_norm(dk, gl.k_norm, hd as u32, eps, self.config.n_head_kv as u32);
                     mark!("qkv_gemv");
                     let window = cfg.layer_sliding_window(l);
                     let start = if window == 0 { 0 } else { seq.saturating_sub(window) };
@@ -3040,6 +3277,8 @@ impl Transformer {
                     ok = ok
                         && cuda.launch_rope_kv_write_f16(
                             [dq, dk, dv],
+                            [gl.q_norm, gl.k_norm],
+                            eps,
                             cache,
                             rope,
                             step,
@@ -3052,9 +3291,9 @@ impl Transformer {
                             half, rope_max,
                             neox,
                         );
-                    mark!("rope+kv_write");
+                    mark!("qk_norm+rope+kv_write");
                     let wo_uses_q8 = CudaBackend::gemv_uses_q8(lw.wo.dtype());
-                    let attention_q8 = if wo_uses_q8 && hd <= 128 && hd.is_multiple_of(32) && !gated {
+                    let attention_q8 = if wo_uses_q8 && hd.is_multiple_of(32) && !gated {
                         res.x_q8
                     } else {
                         0
@@ -3076,6 +3315,7 @@ impl Transformer {
                             step,
                             window as u32,
                             attention_q8,
+                            res.flash_partial,
                         );
                     if gated {
                         ok = ok && cuda.launch_attention_gate(res.xb2, res.qkv, hd as u32, cfg.n_head as u32);
@@ -3091,10 +3331,10 @@ impl Transformer {
                     }
                     &lw.wo
                 };
-                ok = ok && if gl.post_attention_norm != 0 {
+                ok = ok && if gl.post_attention_norm != 0 || gl.bo != 0 {
                     cuda.launch_gemv_dev(
                         res.xb, gl.wo, output.dtype(), output.rows(), output.cols(), res.xb2,
-                        res.x_q8, 0,
+                        res.x_q8, gl.bo,
                     )
                         && cuda.launch_norm_add(res.x, res.xb, gl.post_attention_norm, n_embd, eps, 1)
                 } else {
@@ -3102,16 +3342,16 @@ impl Transformer {
                 };
                 mark!("wo_gemv");
                 ok = ok
-                    && cuda.launch_rmsnorm_q8_1(
+                    && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         res.x,
-                        gl.ffn_norm,
+                        gl.ffn_norm, gl.ffn_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!("rmsnorm_q8_1");
+                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
                 if let Some(wg) = lw.ffn_gate.as_ref() {
                     if gl.ffn_up == 0 {
                         ok = ok
@@ -3191,11 +3431,11 @@ impl Transformer {
                             && cuda.launch_quantize_q8_1(res.x_q8, res.hb, self.config.n_ff as u32);
                     }
                 }
-                mark!("silu_mul+q8_1");
-                ok = ok && if gl.post_ffw_norm != 0 {
+                mark!(if cfg.arch.is_gpt2() { "gelu+q8_1" } else { "silu_mul+q8_1" });
+                ok = ok && if gl.post_ffw_norm != 0 || gl.ffn_down_bias != 0 {
                     cuda.launch_gemv_dev(
                         res.xb, gl.ffn_down, lw.ffn_down.dtype(), lw.ffn_down.rows(),
-                        lw.ffn_down.cols(), res.hb, res.x_q8, 0,
+                        lw.ffn_down.cols(), res.hb, res.x_q8, gl.ffn_down_bias,
                     )
                         && cuda.launch_norm_add(res.x, res.xb, gl.post_ffw_norm, n_embd, eps, 1)
                 } else {
@@ -3208,16 +3448,16 @@ impl Transformer {
             }
             if need_logits {
                 ok = ok
-                    && cuda.launch_rmsnorm_q8_1(
+                    && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         res.x,
-                        res.output_norm,
+                        res.output_norm, res.output_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!("rmsnorm_q8_1");
+                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
                 ok = ok
                     && cuda.launch_gemv_dev(
                         res.logits,
@@ -3238,7 +3478,12 @@ impl Transformer {
             }
             ok
         };
-        let graph = if greedy && !profiling && !host_embed && !independent_slot {
+        let graph = if greedy
+            && layer_limit == self.layers.len()
+            && !profiling
+            && !host_embed
+            && !independent_slot
+        {
             cuda.launch_greedy_graph(token, pos as u32, &mut enqueue)
         } else {
             None
@@ -3269,7 +3514,7 @@ impl Transformer {
             return Ok(None);
         }
         self.prepare_resident_cache(kv)?;
-        if !self.forward_cuda_step(token, pos, kv, true, true)? {
+        if !self.forward_cuda_step(token, pos, kv, true, true, usize::MAX)? {
             return Ok(None);
         }
         let Some(cuda) = self.backend.cuda_mut() else {
@@ -3279,6 +3524,765 @@ impl Transformer {
             return Ok(None);
         };
         Ok(cuda.read_token(res.argmax))
+    }
+
+    /// Greedy token choice with the caller's history penalties applied on the
+    /// device; the only PCIe payload is the 4-byte token id. Falls back to
+    /// the plain device argmax when no penalty is configured.
+    pub(crate) fn forward_gpu_resident_argmax_penalized(
+        &mut self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        penalty: Option<&SpecPenalty>,
+        history: &[u32],
+    ) -> Result<Option<u32>> {
+        let Some(penalty) = penalty else {
+            return self.forward_gpu_resident_argmax(token, pos, kv);
+        };
+        if !self.gpu_res.as_ref().is_some_and(|res| res.output_w != 0) {
+            return Ok(None);
+        }
+        let vocab = self.config.vocab_size;
+        if !self.ensure_spec_batch(1, penalty.entry_cap(vocab)) {
+            return Ok(None);
+        }
+        self.prepare_resident_cache(kv)?;
+        // The captured greedy graph ends in an argmax over raw logits, so a
+        // penalized step enqueues directly and reduces after the penalty pass.
+        if !self.forward_cuda_step(token, pos, kv, true, false, usize::MAX)? {
+            return Ok(None);
+        }
+        let Some(cuda) = self.backend.cuda_mut() else {
+            return Ok(None);
+        };
+        let Some(res) = self.gpu_res.as_ref() else {
+            return Ok(None);
+        };
+        let Some(spec) = res.spec.as_ref() else {
+            return Ok(None);
+        };
+        let packed = penalty.pack(history, vocab);
+        let count = (packed.len() / 8) as u32;
+        let ok = (count == 0 || cuda.htod_bytes(spec.entries, &packed))
+            && cuda.launch_spec_penalty(
+                res.logits,
+                spec.entries,
+                count,
+                penalty.repeat_penalty,
+                penalty.frequency_penalty,
+                penalty.presence_penalty,
+            )
+            && cuda.launch_argmax(res.argmax, res.logits, vocab as u32);
+        if !ok {
+            return Ok(None);
+        }
+        Ok(cuda.read_token(res.argmax))
+    }
+
+    /// LayerSkip draft step: greedy token choice from an early exit after
+    /// `active_layers` transformer layers, fully on the device. The partial
+    /// forward never replays the full-depth decode graph.
+    pub fn forward_gpu_resident_layers_argmax(
+        &mut self,
+        token: u32,
+        pos: usize,
+        kv: &mut KvCache,
+        active_layers: usize,
+    ) -> Result<Option<u32>> {
+        if !self.gpu_res.as_ref().is_some_and(|res| res.output_w != 0)
+            || self.config.specialized_cpu()
+        {
+            return Ok(None);
+        }
+        self.prepare_resident_cache(kv)?;
+        if !self.forward_cuda_step(token, pos, kv, true, true, active_layers)? {
+            return Ok(None);
+        }
+        let Some(cuda) = self.backend.cuda_mut() else {
+            return Ok(None);
+        };
+        let Some(res) = self.gpu_res.as_ref() else {
+            return Ok(None);
+        };
+        Ok(cuda.read_token(res.argmax))
+    }
+
+    /// Whether a causal verify batch of `tokens` rows starting at `start`
+    /// can run as one device pass with the current resident state. Dense
+    /// architectures reuse the batched decode kernels (per-row positions in
+    /// one shared cache); hybrid (qwen35/plamo3) models must use the batched
+    /// prefill path, which is the only one that advances recurrent state.
+    pub(crate) fn cuda_spec_verify_ready(&self, tokens: usize, start: usize, kv: &KvCache) -> bool {
+        let Some(end) = start.checked_add(tokens) else {
+            return false;
+        };
+        let capacity = |res: &GpuResidentState| {
+            res.prefill
+                .as_ref()
+                .map_or(0, |work| {
+                    if self.config.specialized_cpu() {
+                        work.capacity
+                    } else {
+                        work.decode_capacity()
+                    }
+                })
+                // The dp4a verify kernels only accept 4- or 8-row batches.
+                .min(8)
+        };
+        self.backend.cuda().is_some()
+            && self.photon.is_none()
+            && self.gpu_res.as_ref().is_some_and(|res| {
+                res.output_w != 0 && tokens <= res.prefill.as_ref().map_or(0, |_| capacity(res))
+            })
+            && self.gpu_resident_usable(end - 1, kv)
+            && (self.config.arch.is_gpt2() || (end <= self.rope.max_pos && self.rope.half != 0))
+    }
+
+    /// Grow (or lazily create) the speculative verification workspace.
+    fn ensure_spec_batch(&mut self, rows: usize, entry_cap: usize) -> bool {
+        let vocab = self.config.vocab_size;
+        let hybrid_bytes = self.hybrid_delta_bytes();
+        let Some(res) = self.gpu_res.as_mut() else {
+            return false;
+        };
+        if res
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.rows >= rows && spec.entry_cap >= entry_cap)
+        {
+            return true;
+        }
+        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+            eprintln!("[spec-verify] ensure_spec_batch reallocating rows={rows} entry_cap={entry_cap}");
+        }
+        let Some(cuda) = self.backend.cuda_mut() else {
+            return false;
+        };
+        let Some(ids) = cuda.alloc_dev(rows * 4) else {
+            return false;
+        };
+        let Some(logits) = cuda.alloc_dev(rows * vocab * 4) else {
+            return false;
+        };
+        let Some(scratch) = cuda.alloc_dev(rows * vocab.div_ceil(1024) * 8) else {
+            return false;
+        };
+        let Some(entries) = cuda.alloc_dev(rows * entry_cap * 8) else {
+            return false;
+        };
+        let Some(steps) = cuda.alloc_dev(16 * std::mem::size_of::<CudaDecodeStep>()) else {
+            return false;
+        };
+        let snap = if hybrid_bytes == 0 {
+            0
+        } else {
+            let Some(snap) = cuda.alloc_dev(hybrid_bytes) else {
+                return false;
+            };
+            snap
+        };
+        let row_snaps = if hybrid_bytes == 0 {
+            0
+        } else {
+            cuda.alloc_dev(8 * hybrid_bytes).unwrap_or(0)
+        };
+        res.spec = Some(CudaSpecBatch {
+            rows,
+            entry_cap,
+            ids,
+            logits,
+            scratch,
+            entries,
+            steps,
+            snap,
+            snap_pos: 0,
+            row_snaps,
+        });
+        true
+    }
+
+    /// Total recurrent state bytes (delta matrices plus conv history) of the
+    /// resident hybrid layers.
+    fn hybrid_delta_bytes(&self) -> usize {
+        if !self.config.specialized_cpu() {
+            return 0;
+        }
+        let Some(res) = self.gpu_res.as_ref() else {
+            return 0;
+        };
+        let cfg = &self.config;
+        let heads = cfg.ssm_time_step_rank;
+        let dk = cfg.ssm_state_size;
+        let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+        let per_layer = (heads * dk * dk + channels * (cfg.ssm_conv_kernel - 1)) * 4;
+        res.layers.iter().filter(|gl| gl.delta.is_some()).count() * per_layer
+    }
+
+    /// Copy the recurrent state of every resident hybrid layer into the
+    /// speculative workspace so a partially rejected block can roll it back.
+    fn snapshot_hybrid_delta(&mut self) -> bool {
+        // Reuse any existing workspace: `ensure_spec_batch(1, 1)` would shrink
+        // a larger one (a smaller entry cap fails the grow-only guard and
+        // reallocates), discarding rows a verification in flight depends on.
+        let ready = self
+            .gpu_res
+            .as_ref()
+            .and_then(|res| res.spec.as_ref())
+            .is_some_and(|spec| spec.snap != 0);
+        if !ready && !self.ensure_spec_batch(1, 1) {
+            return false;
+        }
+        let (snap, delta_pos) = {
+            let Some(res) = self.gpu_res.as_ref() else {
+                return false;
+            };
+            let Some(spec) = res.spec.as_ref() else {
+                return false;
+            };
+            (spec.snap, res.delta_pos)
+        };
+        if snap == 0 {
+            return false;
+        }
+        let Some(cuda) = self.backend.cuda() else {
+            return false;
+        };
+        if !cuda.sync_context() {
+            return false;
+        }
+        let cfg = &self.config;
+        let heads = cfg.ssm_time_step_rank;
+        let dk = cfg.ssm_state_size;
+        let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+        let state_bytes = heads * dk * dk * 4;
+        let conv_bytes = channels * (cfg.ssm_conv_kernel - 1) * 4;
+        let mut offset = 0u64;
+        let ok = {
+            let Some(res) = self.gpu_res.as_ref() else {
+                return false;
+            };
+            res.layers.iter().filter_map(|gl| gl.delta.as_ref()).all(|delta| {
+                let ok = cuda.copy_dev(snap + offset, delta.state, state_bytes)
+                    && cuda.copy_dev(snap + offset + state_bytes as u64, delta.conv_state, conv_bytes);
+                offset += (state_bytes + conv_bytes) as u64;
+                ok
+            })
+        };
+        if let Some(res) = self.gpu_res.as_mut() {
+            if let Some(spec) = res.spec.as_mut() {
+                spec.snap_pos = delta_pos;
+            }
+        }
+        ok
+    }
+
+    /// Restore the recurrent state snapshotted by `snapshot_hybrid_delta`.
+    fn restore_hybrid_delta(&mut self) -> bool {
+        let (snap, delta_pos) = {
+            let Some(res) = self.gpu_res.as_ref() else {
+                return false;
+            };
+            let Some(spec) = res.spec.as_ref() else {
+                return false;
+            };
+            (spec.snap, spec.snap_pos)
+        };
+        if snap == 0 {
+            return false;
+        }
+        let Some(cuda) = self.backend.cuda() else {
+            return false;
+        };
+        if !cuda.sync_context() {
+            return false;
+        }
+        let cfg = &self.config;
+        let heads = cfg.ssm_time_step_rank;
+        let dk = cfg.ssm_state_size;
+        let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+        let state_bytes = heads * dk * dk * 4;
+        let conv_bytes = channels * (cfg.ssm_conv_kernel - 1) * 4;
+        let mut offset = 0u64;
+        let ok = {
+            let Some(res) = self.gpu_res.as_ref() else {
+                return false;
+            };
+            res.layers.iter().filter_map(|gl| gl.delta.as_ref()).all(|delta| {
+                let ok = cuda.copy_dev(delta.state, snap + offset, state_bytes)
+                    && cuda.copy_dev(delta.conv_state, snap + offset + state_bytes as u64, conv_bytes);
+                offset += (state_bytes + conv_bytes) as u64;
+                ok
+            })
+        };
+        if ok {
+            if let Some(res) = self.gpu_res.as_mut() {
+                res.delta_pos = delta_pos;
+            }
+        }
+        ok
+    }
+
+    /// Snapshot the recurrent state into per-row slot `slot` (the state as of
+    /// row `slot`'s start) for the sequential greedy verify's exact rollback.
+    fn snapshot_hybrid_delta_row(&mut self, slot: usize) -> bool {
+        // Reuse any existing workspace: `ensure_spec_batch(1, 1)` would shrink
+        // a larger one (see `snapshot_hybrid_delta`).
+        let ready = self
+            .gpu_res
+            .as_ref()
+            .and_then(|res| res.spec.as_ref())
+            .is_some_and(|spec| spec.row_snaps != 0);
+        if !ready && !self.ensure_spec_batch(1, 1) {
+            return false;
+        }
+        let Some(base) = self
+            .gpu_res
+            .as_ref()
+            .and_then(|res| res.spec.as_ref())
+            .filter(|spec| spec.row_snaps != 0)
+            .map(|spec| spec.row_snaps + slot as u64 * self.hybrid_delta_bytes() as u64)
+        else {
+            return false;
+        };
+        self.copy_hybrid_delta_packed(base, true, true)
+    }
+
+    /// Restore the recurrent state from per-row slot `slot`, rewinding the
+    /// resident position to `pos`.
+    fn restore_hybrid_delta_row(&mut self, slot: usize, pos: usize) -> bool {
+        let Some(base) = self
+            .gpu_res
+            .as_ref()
+            .and_then(|res| res.spec.as_ref())
+            .filter(|spec| spec.row_snaps != 0)
+            .map(|spec| spec.row_snaps + slot as u64 * self.hybrid_delta_bytes() as u64)
+        else {
+            return false;
+        };
+        if !self.copy_hybrid_delta_packed(base, false, false) {
+            return false;
+        }
+        if let Some(res) = self.gpu_res.as_mut() {
+            res.delta_pos = pos;
+        }
+        true
+    }
+
+    /// Copy the recurrent state of every delta layer between the layer
+    /// buffers and a packed snapshot buffer at `base`; `to_snapshot` selects
+    /// the direction. `asynchronous` issues stream-ordered copies that the
+    /// caller may enqueue between kernel launches without host
+    /// synchronization.
+    fn copy_hybrid_delta_packed(&mut self, base: u64, to_snapshot: bool, asynchronous: bool) -> bool {
+        let Some(cuda) = self.backend.cuda() else {
+            return false;
+        };
+        if !asynchronous && !cuda.sync_context() {
+            return false;
+        }
+        let cfg = &self.config;
+        let heads = cfg.ssm_time_step_rank;
+        let dk = cfg.ssm_state_size;
+        let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+        let state_bytes = heads * dk * dk * 4;
+        let conv_bytes = channels * (cfg.ssm_conv_kernel - 1) * 4;
+        let mut offset = 0u64;
+        let copy = |dst: u64, src: u64, bytes: usize| {
+            if asynchronous {
+                cuda.copy_dev_async(dst, src, bytes)
+            } else {
+                cuda.copy_dev(dst, src, bytes)
+            }
+        };
+        let ok = {
+            let Some(res) = self.gpu_res.as_ref() else {
+                return false;
+            };
+            res.layers
+                .iter()
+                .filter_map(|gl| gl.delta.as_ref())
+                .all(|delta| {
+                    let ok = if to_snapshot {
+                        copy(base + offset, delta.state, state_bytes)
+                            && copy(
+                                base + offset + state_bytes as u64,
+                                delta.conv_state,
+                                conv_bytes,
+                            )
+                    } else {
+                        copy(delta.state, base + offset, state_bytes)
+                            && copy(
+                                delta.conv_state,
+                                base + offset + state_bytes as u64,
+                                conv_bytes,
+                            )
+                    };
+                    offset += (state_bytes + conv_bytes) as u64;
+                    ok
+                })
+        };
+        ok
+    }
+
+    /// Sequential greedy verification through the exact single-token kernel
+    /// path: every row runs the same kernel sequence (direct enqueue, no CUDA
+    /// graph, no synchronization between rows) a standard greedy generation
+    /// step uses, so each row's logits are bit-identical to plain generation.
+    /// The penalty and argmax reductions run on the device with the same IEEE
+    /// f32 arithmetic and first-index tie rule as the CPU sampler, so the
+    /// reduced ids equal the choices a standard greedy run would make. Only
+    /// `[u32; rows]` crosses back to the host, once per block.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn cuda_spec_verify_sequential(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+        kv: &mut KvCache,
+        penalty: Option<&SpecPenalty>,
+        windows: &[&[u32]],
+    ) -> Result<Option<SpecVerify>> {
+        let rows = tokens.len();
+        if rows == 0 || rows > 8 || !self.cuda_spec_verify_ready(rows, start, kv) {
+            return Ok(None);
+        }
+        let vocab = self.config.vocab_size;
+        let entry_cap = penalty.map_or(0, |penalty| penalty.entry_cap(vocab));
+        if !self.ensure_spec_batch(rows, entry_cap) {
+            return Ok(None);
+        }
+        self.prepare_resident_cache(kv)?;
+        // Hybrid models snapshot the recurrent state before every row (one
+        // stream-ordered copy each) so a partial rejection can roll back
+        // without replaying the committed prefix. The block-start snapshot
+        // also gives every failure path a clean rollback.
+        let hybrid = self.config.specialized_cpu();
+        if hybrid && !self.snapshot_hybrid_delta() {
+            return Ok(None);
+        }
+        let row_snaps = hybrid
+            && self
+                .gpu_res
+                .as_ref()
+                .and_then(|res| res.spec.as_ref())
+                .is_some_and(|spec| spec.row_snaps != 0);
+        // Pack every row's penalty window up front; one upload serves the
+        // whole block.
+        let row_entries: Vec<Vec<u8>> = penalty
+            .map(|penalty| {
+                windows
+                    .iter()
+                    .take(rows)
+                    .map(|window| penalty.pack(window, vocab))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if penalty.is_some() {
+            let mut packed = vec![0u8; rows * entry_cap * 8];
+            for (i, entries) in row_entries.iter().enumerate() {
+                packed[i * entry_cap * 8..i * entry_cap * 8 + entries.len()]
+                    .copy_from_slice(entries);
+            }
+            let Some(entries) = self
+                .gpu_res
+                .as_ref()
+                .and_then(|res| res.spec.as_ref())
+                .map(|spec| spec.entries)
+                .filter(|&ptr| ptr != 0)
+            else {
+                return Ok(None);
+            };
+            let Some(cuda) = self.backend.cuda_mut() else {
+                return Ok(None);
+            };
+            if !cuda.htod_bytes(entries, &packed) {
+                return Ok(None);
+            }
+        }
+        let mut failed = false;
+        let mut result: Vec<u32> = Vec::with_capacity(rows);
+        for j in 0..rows {
+            if row_snaps && !self.snapshot_hybrid_delta_row(j) {
+                failed = true;
+                break;
+            }
+            match self.forward_cuda_step(tokens[j], start + j, kv, true, true, usize::MAX) {
+                Ok(true) => {}
+                Ok(false) => {
+                    failed = true;
+                    break;
+                }
+                Err(error) => {
+                    let _ = self.rollback_hybrid_verify(kv, start, hybrid);
+                    return Err(error);
+                }
+            }
+            let (logits, argmax, entries) = {
+                let Some(res) = self.gpu_res.as_ref() else {
+                    failed = true;
+                    break;
+                };
+                let Some(spec) = res.spec.as_ref() else {
+                    failed = true;
+                    break;
+                };
+                (res.logits, res.argmax, spec.entries)
+            };
+            let Some(cuda) = self.backend.cuda() else {
+                failed = true;
+                break;
+            };
+            let mut ok = true;
+            if let Some(penalty) = penalty {
+                let count = row_entries[j].len() / 8;
+                if count > 0 {
+                    ok = cuda.launch_spec_penalty(
+                        logits,
+                        entries + j as u64 * (entry_cap * 8) as u64,
+                        count as u32,
+                        penalty.repeat_penalty,
+                        penalty.frequency_penalty,
+                        penalty.presence_penalty,
+                    );
+                }
+            }
+            ok = ok && cuda.launch_argmax(argmax, logits, vocab as u32);
+            if !ok {
+                failed = true;
+                break;
+            }
+            // One reduced id per row; a row whose choice disagrees with the
+            // next proposal ends the block, so the rows after the first
+            // mismatch are never launched.
+            let Some(choice) = cuda.read_token(argmax) else {
+                failed = true;
+                break;
+            };
+            result.push(choice);
+            if choice as usize >= vocab
+                || (j + 1 < rows && choice != tokens[j + 1])
+            {
+                // The committed prefix includes this row, so capture its
+                // end state ("before row j+1") before stopping; the walk's
+                // rollback restores exactly this snapshot.
+                if row_snaps && j + 1 < rows && !self.snapshot_hybrid_delta_row(j + 1) {
+                    failed = true;
+                }
+                break;
+            }
+        }
+        if failed {
+            if !self.rollback_hybrid_verify(kv, start, hybrid) {
+                return Err(VortexError("CUDA recurrent rollback failed".into()));
+            }
+            return Ok(None);
+        }
+        Ok(Some(SpecVerify::Ids(result)))
+    }
+
+    /// Roll the recurrent state and KV cursor back to the start of an
+    /// aborted sequential verification.
+    fn rollback_hybrid_verify(&mut self, kv: &mut KvCache, start: usize, hybrid: bool) -> bool {
+        if hybrid && !self.restore_hybrid_delta() {
+            return false;
+        }
+        kv.truncate(start);
+        true
+    }
+
+    /// Verify one speculative block in a single batched device pass. Row `j`
+    /// holds the target logits for the token at position `start + j`; greedy
+    /// verification reads back only `[u32; rows]`, stochastic verification one
+    /// full-vocab row per token. `windows[j]` is the penalty history of row `j`
+    /// (only consulted when `penalty` is set and `greedy` is true).
+    pub(crate) fn cuda_spec_verify(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+        kv: &mut KvCache,
+        greedy: bool,
+        penalty: Option<&SpecPenalty>,
+        windows: &[&[u32]],
+    ) -> Result<Option<SpecVerify>> {
+        let rows = tokens.len();
+        let vocab = self.config.vocab_size;
+        let entry_cap = penalty.map_or(0, |penalty| penalty.entry_cap(vocab));
+        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+            let current = self.gpu_res.as_ref().and_then(|res| res.spec.as_ref())
+                .map(|spec| (spec.rows, spec.entry_cap, spec.logits));
+            eprintln!(
+                "[spec-verify] rows={rows} entry_cap={entry_cap} workspace={current:?} ready={}",
+                self.cuda_spec_verify_ready(tokens.len(), start, kv)
+            );
+        }
+        if !self.cuda_spec_verify_ready(tokens.len(), start, kv) {
+            return Ok(None);
+        }
+        if !self.ensure_spec_batch(rows, entry_cap) {
+            return Ok(None);
+        }
+        self.prepare_resident_cache(kv)?;
+        self.prepare_cuda_delta_prefix(kv, start)?;
+        // Hybrid (qwen35/plamo3) layers only advance recurrent state through
+        // the batched prefill path; snapshot it first so a partially rejected
+        // block can roll back. Dense architectures use the decode-batch
+        // kernels with per-row positions in the shared cache, which match the
+        // greedy step kernels far more closely than the MMA prefill path.
+        let hybrid = self.config.specialized_cpu();
+        let cache = self
+            .gpu_res
+            .as_ref()
+            .ok_or_else(|| VortexError("CUDA resident state is unavailable".into()))?
+            .cache_for(kv);
+        if hybrid {
+            if !self.snapshot_hybrid_delta() {
+                return Ok(None);
+            }
+        }
+        let device_steps = if hybrid {
+            0
+        } else {
+            let mut steps = [CudaDecodeStep::default(); 16];
+            for (j, &token) in tokens.iter().enumerate() {
+                steps[j] = CudaDecodeStep {
+                    token,
+                    pos: (start + j) as u32,
+                    cache,
+                };
+            }
+            let padded = if rows <= 4 { 4 } else { 8 };
+            for j in rows..padded {
+                steps[j] = steps[j % rows.max(1)];
+            }
+            let step_bytes = unsafe {
+                // All record fields are initialized and the ABI has no padding.
+                std::slice::from_raw_parts(
+                    steps.as_ptr().cast(),
+                    padded * std::mem::size_of::<CudaDecodeStep>(),
+                )
+            };
+            let Some(device_steps) = self
+                .gpu_res
+                .as_ref()
+                .and_then(|res| res.spec.as_ref())
+                .map(|spec| spec.steps)
+                .filter(|&ptr| ptr != 0)
+            else {
+                return Ok(None);
+            };
+            let Some(cuda) = self.backend.cuda_mut() else {
+                return Ok(None);
+            };
+            if !cuda.htod_bytes(device_steps, step_bytes) {
+                return Ok(None);
+            }
+            device_steps
+        };
+        {
+            let attention = if hybrid {
+                CudaBatchAttention::Prefill { cache, start }
+            } else {
+                CudaBatchAttention::Decode { steps: device_steps }
+            };
+            let mut ok = self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::All, true)?;
+            if !ok && std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+                eprintln!("[spec-verify] enqueue_cuda_batch returned false (rows={rows}, hybrid={hybrid})");
+            }
+            let Some(cuda) = self.backend.cuda_mut() else {
+                return Ok(None);
+            };
+            let Some(res) = self.gpu_res.as_ref() else {
+                return Ok(None);
+            };
+            let Some(work) = res.prefill.as_ref() else {
+                return Ok(None);
+            };
+            let Some(spec) = res.spec.as_ref() else {
+                return Ok(None);
+            };
+            let n_embd = self.config.n_embd as u32;
+            let eps = self.config.norm_eps;
+            let row_bytes = (vocab * 4) as u64;
+            // The single-token greedy path projects the LM head with the same
+            // norm+gemv kernels, so a verified argmax matches a plain step.
+            for i in 0..rows {
+                let hidden = work.x + (i * self.config.n_embd) as u64 * 4;
+                ok = ok
+                    && cuda.launch_norm_q8_1(
+                        res.xb,
+                        res.x_q8,
+                        hidden,
+                        res.output_norm,
+                        res.output_norm_bias,
+                        n_embd,
+                        eps,
+                        1,
+                    )
+                    && cuda.launch_gemv_dev(
+                        spec.logits + i as u64 * row_bytes,
+                        res.output_w,
+                        self.output.dtype(),
+                        self.output.rows(),
+                        self.output.cols(),
+                        res.xb,
+                        res.x_q8,
+                        0,
+                    );
+            }
+            if let Some(penalty) = penalty.filter(|_| greedy) {
+                let stride = (entry_cap * 8) as u64;
+                let row_entries: Vec<Vec<u8>> =
+                    windows.iter().take(rows).map(|window| penalty.pack(window, vocab)).collect();
+                let mut packed = vec![0u8; rows * entry_cap * 8];
+                for (i, entries) in row_entries.iter().enumerate() {
+                    packed[i * entry_cap * 8..i * entry_cap * 8 + entries.len()]
+                        .copy_from_slice(entries);
+                }
+                ok = ok && cuda.htod_bytes(spec.entries, &packed);
+                for (i, entries) in row_entries.iter().enumerate() {
+                    ok = ok
+                        && cuda.launch_spec_penalty(
+                            spec.logits + i as u64 * row_bytes,
+                            spec.entries + i as u64 * stride,
+                            (entries.len() / 8) as u32,
+                            penalty.repeat_penalty,
+                            penalty.frequency_penalty,
+                            penalty.presence_penalty,
+                        );
+                }
+            }
+            let result = if greedy {
+                ok = ok
+                    && cuda.launch_argmax_batch(
+                        spec.ids,
+                        spec.scratch,
+                        spec.logits,
+                        vocab as u32,
+                        rows as u32,
+                    );
+                let mut ids = vec![0u32; rows];
+                ok = ok && cuda.read_tokens(&mut ids, spec.ids);
+                ok.then_some(SpecVerify::Ids(ids))
+            } else {
+                let mut logits = vec![0.0; rows * vocab];
+                ok = ok && cuda.finish_logits(&mut logits, spec.logits);
+                ok.then_some(SpecVerify::Logits(logits))
+            };
+            match result {
+                Some(result) => {
+                    for (i, &token) in tokens.iter().enumerate() {
+                        kv.record_token(start + i, token);
+                    }
+                    Ok(Some(result))
+                }
+                None => {
+                    if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+                        eprintln!("[spec-verify] batch aborted (greedy={greedy}, rows={rows})");
+                    }
+                    Err(VortexError("CUDA speculative verify launch failed".into()))
+                }
+            }
+        }
     }
 
     fn try_init_opencl_resident(&mut self) {
@@ -4773,7 +5777,7 @@ impl Transformer {
         let greedy = greedy_ids.is_some();
         let attention = CudaBatchAttention::Decode { steps: batch.steps };
         let output = cuda.launch_decode_batch(batch.steps, step_bytes, batch_size, greedy, || {
-            self.enqueue_cuda_batch(tokens, attention, false).is_ok_and(|ok| ok)
+            self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::None, false).is_ok_and(|ok| ok)
                 && self.enqueue_cuda_batch_output(res, batch, cuda, batch_size, greedy)
         });
         let vocab = self.config.vocab_size;
@@ -4810,8 +5814,8 @@ impl Transformer {
         let norm_bytes = (n_embd * 4) as u64;
         let quant_bytes = (n_embd.div_ceil(32) * Q8_1_BYTES) as u64;
         let output = if CudaBackend::supports_prefill_matrix(self.output.dtype(), n_embd, false) {
-            cuda.launch_rmsnorm_q8_1(
-                work.norm, work.q8, work.x, res.output_norm, n_embd as u32, eps,
+            cuda.launch_norm_q8_1(
+                work.norm, work.q8, work.x, res.output_norm, res.output_norm_bias, n_embd as u32, eps,
                 batch_size.next_multiple_of(4) as u32,
             ) && (0..batch_size).step_by(8).all(|i| {
                 let rows = (batch_size - i).min(8).next_multiple_of(4) as u32;
@@ -4824,9 +5828,9 @@ impl Transformer {
             (0..batch_size).all(|i| {
                 let norm = work.norm + i as u64 * norm_bytes;
                 let q8 = work.q8 + i as u64 * quant_bytes;
-                cuda.launch_rmsnorm_q8_1(
+                cuda.launch_norm_q8_1(
                     norm, q8, work.x + i as u64 * norm_bytes,
-                    res.output_norm, n_embd as u32, eps, 1,
+                    res.output_norm, res.output_norm_bias, n_embd as u32, eps, 1,
                 ) && cuda.launch_gemv_dev(
                     batch.logits + (i * vocab * 4) as u64, res.output_w,
                     self.output.dtype(), vocab, n_embd, norm, q8, 0,
@@ -5046,6 +6050,76 @@ impl Transformer {
     }
 }
 
+/// Result of one device-side speculative verification pass.
+pub(crate) enum SpecVerify {
+    /// One reduced token id per verified row.
+    Ids(Vec<u32>),
+    /// Full-vocab logits rows, `rows * vocab` floats.
+    Logits(Vec<f32>),
+}
+
+/// History penalty terms replicated on the device so greedy speculative
+/// choices stay bit-identical to `Sampler::sample` with the same settings.
+#[derive(Clone, Copy)]
+pub(crate) struct SpecPenalty {
+    repeat_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    last_n: usize,
+}
+
+impl SpecPenalty {
+    fn none_if_identity(params: &SampleParams) -> Option<Self> {
+        if params.repeat_penalty == 1.0
+            && params.frequency_penalty == 0.0
+            && params.presence_penalty == 0.0
+        {
+            return None;
+        }
+        let last_n = if params.repeat_last_n > 0 {
+            params.repeat_last_n as usize
+        } else {
+            usize::MAX
+        };
+        Some(Self {
+            repeat_penalty: params.repeat_penalty,
+            frequency_penalty: params.frequency_penalty,
+            presence_penalty: params.presence_penalty,
+            last_n,
+        })
+    }
+
+    fn entry_cap(&self, vocab: usize) -> usize {
+        self.last_n.min(vocab).max(1)
+    }
+
+    /// Pack the distinct (token, count) pairs of the penalty window as
+    /// little-endian u32 pairs. The device transform is per-token, so the
+    /// entry order does not affect the result.
+    fn pack(&self, history: &[u32], vocab: usize) -> Vec<u8> {
+        let start = history.len().saturating_sub(self.last_n);
+        let mut window: Vec<u32> = history[start..]
+            .iter()
+            .copied()
+            .filter(|&token| (token as usize) < vocab)
+            .collect();
+        window.sort_unstable();
+        let mut packed = Vec::with_capacity(window.len() * 8);
+        let mut i = 0;
+        while i < window.len() {
+            let token = window[i];
+            let mut count = 1;
+            while i + count < window.len() && window[i + count] == token {
+                count += 1;
+            }
+            packed.extend_from_slice(&token.to_le_bytes());
+            packed.extend_from_slice(&(count as u32).to_le_bytes());
+            i += count;
+        }
+        packed
+    }
+}
+
 /// A generation session using one draft model and one target model with
 /// matching token IDs. Verification uses a single causal batch per block.
 pub struct SpeculativeDecoder<'a> {
@@ -5066,6 +6140,12 @@ pub struct SpeculativeDecoder<'a> {
     finished: bool,
     drafted: usize,
     accepted: usize,
+    /// Target verification runs as one batched device pass.
+    gpu_verify: bool,
+    /// Greedy draft steps stay on the device (argmax-only readback).
+    gpu_draft: bool,
+    greedy: bool,
+    penalty: Option<SpecPenalty>,
 }
 
 impl<'a> SpeculativeDecoder<'a> {
@@ -5093,8 +6173,39 @@ impl<'a> SpeculativeDecoder<'a> {
                 "draft decoding requires dense KV caches without PHOTON".into(),
             ));
         }
-        let mut target_kv = target.new_cpu_kv_cache(context, dtype);
-        let mut draft_kv = draft.new_cpu_kv_cache(context, dtype);
+        let greedy = params.temperature <= 0.0;
+        let penalty = SpecPenalty::none_if_identity(&params);
+        // Probe device-resident verification before committing cache modes.
+        let mut target_kv = target.new_kv_cache(context, dtype);
+        let probe_rows = max_draft + 1;
+        let gpu_verify = target.cuda_spec_verify_ready(
+            probe_rows,
+            target_kv.max_seq().saturating_sub(probe_rows),
+            &target_kv,
+        );
+        if !gpu_verify {
+            target_kv.use_cpu();
+        }
+        let gpu_draft = greedy
+            && draft.backend.cuda().is_some()
+            && draft.gpu_res.as_ref().is_some_and(|res| res.output_w != 0);
+        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "[spec-probe] gpu_verify={gpu_verify} gpu_draft={gpu_draft} max_seq={} rope_max={} capacity={}",
+                target_kv.max_seq(),
+                target.rope.max_pos,
+                target
+                    .gpu_res
+                    .as_ref()
+                    .and_then(|res| res.prefill.as_ref())
+                    .map_or(0, |work| work.decode_capacity()),
+            );
+        }
+        let mut draft_kv = if draft.backend.cuda().is_some() {
+            draft.new_kv_cache(context, dtype)
+        } else {
+            draft.new_cpu_kv_cache(context, dtype)
+        };
         let target_next = target.prefill(prompt, &mut target_kv)?.to_vec();
         let draft_next = draft.prefill(prompt, &mut draft_kv)?.to_vec();
         let max_draft = max_draft.min(target_kv.max_seq()).min(draft_kv.max_seq());
@@ -5116,6 +6227,10 @@ impl<'a> SpeculativeDecoder<'a> {
             finished: false,
             drafted: 0,
             accepted: 0,
+            gpu_verify,
+            gpu_draft,
+            greedy,
+            penalty,
         })
     }
 
@@ -5131,12 +6246,20 @@ impl<'a> SpeculativeDecoder<'a> {
         self.accepted as f64 / self.drafted.max(1) as f64
     }
 
+    /// Whether verification runs as a batched device pass.
+    pub fn device_verify(&self) -> bool {
+        self.gpu_verify
+    }
+
     /// Return up to `remaining` tokens. The final correction or bonus token
     /// is forwarded at the start of the next step if generation continues.
     pub fn step(&mut self, remaining: usize, is_stop: impl Fn(u32) -> bool) -> Result<&[u32]> {
         self.output.clear();
         if self.finished || remaining == 0 {
             return Ok(&self.output);
+        }
+        if self.gpu_verify {
+            return self.step_gpu(remaining, &is_stop);
         }
         if let Some(token) = self.pending {
             let pos = self.history.len() - 1;
@@ -5194,6 +6317,579 @@ impl<'a> SpeculativeDecoder<'a> {
         }
         self.finished = self.output.last().is_some_and(|&token| is_stop(token));
         Ok(&self.output)
+    }
+
+    /// Device-resident step: drafting and verification stay in VRAM; the only
+    /// PCIe payloads are token ids (greedy) or one logits row per proposal
+    /// (stochastic rejection sampling).
+    fn step_gpu(&mut self, remaining: usize, is_stop: &impl Fn(u32) -> bool) -> Result<&[u32]> {
+        let pos = self.history.len();
+        let pending = self.pending;
+        let room = self
+            .target_kv
+            .max_seq()
+            .min(self.draft_kv.max_seq())
+            .saturating_sub(pos);
+        let capacity = self
+            .target
+            .gpu_res
+            .as_ref()
+            .and_then(|res| res.prefill.as_ref())
+            .map_or(1, |work| {
+                if self.target.config.specialized_cpu() {
+                    work.capacity
+                } else {
+                    work.decode_capacity()
+                }
+                // The dp4a verify kernels only accept 4- or 8-row batches.
+                .min(8)
+            });
+        let count = self
+            .max_draft
+            .min(room)
+            .min(remaining - 1)
+            .min(capacity.saturating_sub(1));
+        let (accepted, next) = if count == 0 {
+            let next = match pending {
+                Some(token) => Some(self.target_choice_single(token, pos - 1)?),
+                None => Some(
+                    self.sampler
+                        .sample(&mut self.target_next, &self.history, &mut self.target_probs),
+                ),
+            };
+            (0, next)
+        } else {
+            self.verify_gpu(pos, count, pending, is_stop)?
+        };
+        self.output.truncate(accepted);
+        // verify_gpu already extended the history with accepted proposals.
+        if let Some(token) = next {
+            self.output.push(token);
+            self.history.push(token);
+            self.pending = Some(token);
+        } else {
+            self.pending = None;
+        }
+        self.finished = self.output.last().is_some_and(|&token| is_stop(token));
+        Ok(&self.output)
+    }
+
+    /// Greedy choice for one unforwarded token; the device path reduces to a
+    /// 4-byte readback, the CPU fallback keeps a plain forward.
+    fn target_choice_single(&mut self, token: u32, pos: usize) -> Result<u32> {
+        if let Some(choice) = self.target.forward_gpu_resident_argmax_penalized(
+            token,
+            pos,
+            &mut self.target_kv,
+            self.penalty.as_ref(),
+            &self.history,
+        )? {
+            return Ok(choice);
+        }
+        let mut logits = self
+            .target
+            .forward(token, pos, &mut self.target_kv)
+            .inspect_err(|_| self.finished = true)?
+            .to_vec();
+        Ok(self.sampler.penalties.sample(&mut logits, &self.history))
+    }
+
+    /// One draft proposal from the token at position `at`.
+    fn draft_choice(&mut self, feed: u32, at: usize, stochastic: bool, slot: usize) -> Result<u32> {
+        if stochastic {
+            let logits = self
+                .draft
+                .forward(feed, at, &mut self.draft_kv)
+                .inspect_err(|_| self.finished = true)?;
+            self.draft_next.copy_from_slice(logits);
+            let probs = &mut self.draft_probs[slot];
+            return Ok(self.sampler.sample(&mut self.draft_next, &self.history, probs));
+        }
+        if self.gpu_draft {
+            if let Some(choice) = self.draft.forward_gpu_resident_argmax_penalized(
+                feed,
+                at,
+                &mut self.draft_kv,
+                self.penalty.as_ref(),
+                &self.history,
+            )? {
+                return Ok(choice);
+            }
+        }
+        let mut logits = self
+            .draft
+            .forward(feed, at, &mut self.draft_kv)
+            .inspect_err(|_| self.finished = true)?
+            .to_vec();
+        Ok(self.sampler.penalties.sample(&mut logits, &self.history))
+    }
+
+    /// VORTEX_SPEC_DEBUG=2 differential: the exact sequential single-path
+    /// verification (the kernels a standard greedy run would use) against the
+    /// batched verify pass, printing per-row argmax, top-2 margins, and the
+    /// maximum raw-logit deviation. Device state is rolled back afterwards so
+    /// the real verification is unaffected.
+    fn spec_debug_differential(
+        &mut self,
+        batch: &[u32],
+        start: usize,
+        windows: &[&[u32]],
+    ) -> Result<()> {
+        let rows = batch.len();
+        let hybrid = self.target.config.specialized_cpu();
+        if hybrid && !self.target.snapshot_hybrid_delta() {
+            self.finished = true;
+            return Err(VortexError("CUDA target recurrent snapshot failed".into()));
+        }
+        let top2 = |logits: &[f32]| -> (u32, f32, f32) {
+            let mut top = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for (i, &v) in logits.iter().enumerate() {
+                if v > top.1 {
+                    top.2 = top.1;
+                    top.1 = v;
+                    top.0 = i as u32;
+                } else if v > top.2 {
+                    top.2 = v;
+                }
+            }
+            (top.0, top.1, top.1 - top.2)
+        };
+        // Read the hybrid recurrent state so the single-path and batch
+        // kernels' state writes can be compared bit-for-bit.
+        let read_state = |target: &Transformer| -> Option<Vec<Vec<f32>>> {
+            let res = target.gpu_res.as_ref()?;
+            let cuda = target.backend.cuda()?;
+            let cfg = &target.config;
+            let mut deltas = Vec::new();
+            for gl in res.layers.iter() {
+                if let Some(delta) = gl.delta.as_ref() {
+                    let heads = cfg.ssm_time_step_rank;
+                    let dk = cfg.ssm_state_size;
+                    let channels = 2 * cfg.ssm_group_count * dk + cfg.ssm_inner_size;
+                    let mut state = vec![0.0f32; heads * dk * dk];
+                    let mut conv = vec![0.0f32; channels * (cfg.ssm_conv_kernel - 1)];
+                    if !cuda.finish_logits(&mut state, delta.state)
+                        || !cuda.finish_logits(&mut conv, delta.conv_state)
+                    {
+                        return None;
+                    }
+                    deltas.push(state);
+                    deltas.push(conv);
+                }
+            }
+            Some(deltas)
+        };
+        let mut single = Vec::with_capacity(rows);
+        let mut probs: Vec<f64> = Vec::new();
+        for j in 0..rows {
+            let raw = self
+                .target
+                .forward(batch[j], start + j, &mut self.target_kv)
+                .inspect_err(|_| self.finished = true)?
+                .to_vec();
+            let mut logits = raw.clone();
+            let window: Vec<u32> = windows[j].to_vec();
+            let choice = self.sampler.sample(&mut logits, &window, &mut probs);
+            let (id, value, margin) = top2(&logits);
+            single.push((choice, id, value, margin, raw));
+        }
+        let single_state = read_state(&self.target);
+        if hybrid && !self.target.restore_hybrid_delta() {
+            self.finished = true;
+            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+        }
+        self.target_kv.truncate(start);
+        // The greedy device path: sequential single-step verification with
+        // device-side penalties. Its ids must equal the CPU ground truth
+        // bit-for-bit.
+        let gpu_pen = self.penalty.as_ref().filter(|_| self.greedy);
+        match self
+            .target
+            .cuda_spec_verify_sequential(batch, start, &mut self.target_kv, gpu_pen, windows)?
+        {
+            Some(SpecVerify::Ids(ids)) => {
+                for (j, id) in ids.iter().enumerate() {
+                    let (s_choice, s_id, s_value, s_margin, _) = &single[j];
+                    eprintln!(
+                        "[spec2] row {j}: sequential={id} single=({s_choice}, {s_id}, \
+                         {s_value:.4}, m={s_margin:.4}){}",
+                        if id == s_choice { "" } else { " MISMATCH" }
+                    );
+                }
+            }
+            _ => eprintln!("[spec2] sequential verification unavailable"),
+        }
+        if hybrid && !self.target.restore_hybrid_delta() {
+            self.finished = true;
+            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+        }
+        self.target_kv.truncate(start);
+        let batched = match self
+            .target
+            .cuda_spec_verify(batch, start, &mut self.target_kv, false, None, windows)?
+        {
+            Some(SpecVerify::Logits(logits)) => logits,
+            _ => {
+                eprintln!("[spec2] batched verification unavailable");
+                if hybrid && !self.target.restore_hybrid_delta() {
+                    self.finished = true;
+                    return Err(VortexError("CUDA target recurrent rollback failed".into()));
+                }
+                self.target_kv.truncate(start);
+                return Ok(());
+            }
+        };
+        let vocab = self.target.config.vocab_size;
+        for j in 0..rows {
+            let raw = &batched[j * vocab..(j + 1) * vocab];
+            let mut logits = raw.to_vec();
+            let window: Vec<u32> = windows[j].to_vec();
+            let choice = self.sampler.sample(&mut logits, &window, &mut probs);
+            let (id, value, margin) = top2(&logits);
+            let (s_choice, s_id, s_value, s_margin, s_raw) = &single[j];
+            let max_delta = s_raw
+                .iter()
+                .zip(raw)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[spec2] row {j}: batch=({choice}, {id}, {value:.4}, m={margin:.4}) \
+                 single=({s_choice}, {s_id}, {s_value:.4}, m={s_margin:.4}) maxΔ={max_delta:.5}\
+                 {}",
+                if choice == *s_choice { "" } else { " MISMATCH" }
+            );
+        }
+        if let (Some(single_state), Some(batch_state)) = (&single_state, read_state(&self.target)) {
+            let mut differing = 0usize;
+            let mut max_state = 0.0f32;
+            for (a, b) in single_state.iter().zip(batch_state.iter()) {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    if x.to_bits() != y.to_bits() {
+                        differing += 1;
+                        max_state = max_state.max((x - y).abs());
+                    }
+                }
+            }
+            eprintln!(
+                "[spec2] recurrent state: {} words differ (max |Δ| = {max_state:e})"
+                , if differing == 0 { "BIT-EXACT".to_string() } else { differing.to_string() }
+            );
+        }
+        if hybrid && !self.target.restore_hybrid_delta() {
+            self.finished = true;
+            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+        }
+        self.target_kv.truncate(start);
+        Ok(())
+    }
+
+    fn verify_gpu(
+        &mut self,
+        pos: usize,
+        count: usize,
+        pending: Option<u32>,
+        is_stop: &impl Fn(u32) -> bool,
+    ) -> Result<(usize, Option<u32>)> {
+        let stochastic = !self.greedy;
+        let timing = std::env::var_os("VORTEX_SPEC_DEBUG").is_some();
+        let t_draft_start = timing.then(std::time::Instant::now);
+        if stochastic {
+            self.draft_probs.resize_with(count, Vec::new);
+        }
+        self.output.clear();
+        // A hybrid draft advances recurrent state with every chain step;
+        // snapshot it so a partial rejection can roll the draft back.
+        let draft_hybrid = self.draft.config.specialized_cpu() && self.gpu_draft;
+        if draft_hybrid && !self.draft.snapshot_hybrid_delta() {
+            self.finished = true;
+            return Err(VortexError("CUDA draft recurrent snapshot failed".into()));
+        }
+        // Draft the proposal chain. Each proposal feeds the next draft
+        // forward; a final forward keeps the draft cache complete when the
+        // whole block is accepted.
+        let mut i = 0;
+        while i < count {
+            let token = if i == 0 && pending.is_none() {
+                let probs = if stochastic {
+                    &mut self.draft_probs[0]
+                } else {
+                    &mut self.target_probs
+                };
+                self.sampler.sample(&mut self.draft_next, &self.history, probs)
+            } else {
+                let (feed, at) = if i == 0 {
+                    (pending.expect("pending token in the draft chain"), pos - 1)
+                } else {
+                    (self.output[i - 1], pos + i - 1)
+                };
+                self.draft_choice(feed, at, stochastic, i)?
+            };
+            self.output.push(token);
+            self.history.push(token);
+            i += 1;
+            if is_stop(token) {
+                break;
+            }
+            if i == count {
+                let feed = self.output[i - 1];
+                let at = pos + i - 1;
+                if stochastic {
+                    let logits = self
+                        .draft
+                        .forward(feed, at, &mut self.draft_kv)
+                        .inspect_err(|_| self.finished = true)?;
+                    self.draft_next.copy_from_slice(logits);
+                } else if self.gpu_draft {
+                    if !self
+                        .draft
+                        .forward_gpu_resident(feed, at, &mut self.draft_kv, false)?
+                    {
+                        self.finished = true;
+                        return Err(VortexError("CUDA draft forward failed".into()));
+                    }
+                } else {
+                    self.draft
+                        .forward(feed, at, &mut self.draft_kv)
+                        .inspect_err(|_| self.finished = true)?;
+                }
+            }
+        }
+        let proposals = self.output.len();
+        self.history.truncate(pos);
+        let t_verify_start = timing.then(std::time::Instant::now);
+        let t_draft_ms = t_draft_start
+            .zip(t_verify_start)
+            .map(|(start, now)| now.duration_since(start).as_secs_f64() * 1e3);
+
+        // Verify [pending?, d_0..d_{n-1}] in one batched device pass.
+        let mut batch = Vec::with_capacity(proposals + 1);
+        if let Some(token) = pending {
+            batch.push(token);
+        }
+        batch.extend_from_slice(&self.output);
+        let start = if pending.is_some() { pos - 1 } else { pos };
+        let rows = batch.len();
+        // Row j predicts the token at position start + j + 1; its penalty
+        // window is the committed prefix plus the first j proposals.
+        let base = if pending.is_some() { pos } else { pos + 1 };
+        let mut full = self.history.clone();
+        full.extend_from_slice(&self.output);
+        let windows: Vec<&[u32]> = (0..rows)
+            .map(|j| &full[..(base + j).min(full.len())])
+            .collect();
+        if std::env::var("VORTEX_SPEC_DEBUG").as_deref() == Ok("2") {
+            self.spec_debug_differential(&batch, start, &windows)?;
+        }
+        let gpu_pen = self.penalty.as_ref().filter(|_| self.greedy);
+        // Greedy verification runs every row through the exact single-token
+        // kernel sequence so the committed tokens are bit-for-bit identical to
+        // standard greedy generation; stochastic verification keeps the one
+        // batched pass with per-row CPU rejection sampling.
+        let verify = if self.greedy {
+            self.target
+                .cuda_spec_verify_sequential(&batch, start, &mut self.target_kv, gpu_pen, &windows)
+        } else {
+            self.target
+                .cuda_spec_verify(&batch, start, &mut self.target_kv, false, None, &windows)
+        }
+        .inspect_err(|_| self.finished = true)?
+        .ok_or_else(|| {
+            self.finished = true;
+            VortexError("CUDA speculative verification unavailable".into())
+        })?;
+
+        let (mut accepted, mut next) = (0, None);
+        let t_rollback_start = timing.then(std::time::Instant::now);
+        let t_verify_ms = t_verify_start
+            .zip(t_rollback_start)
+            .map(|(start, now)| now.duration_since(start).as_secs_f64() * 1e3);
+        let mut stop = false;
+        match verify {
+            SpecVerify::Ids(ids) => {
+                let choices: Vec<u32> = if pending.is_some() {
+                    ids
+                } else {
+                    let mut choices = Vec::with_capacity(proposals + 1);
+                    choices.push(
+                        self.sampler
+                            .penalties
+                            .sample(&mut self.target_next, &self.history),
+                    );
+                    choices.extend_from_slice(&ids);
+                    choices
+                };
+                for i in 0..proposals {
+                    let choice = choices[i];
+                    let token = self.output[i];
+                    if choice != token {
+                        next = Some(choice);
+                        break;
+                    }
+                    accepted += 1;
+                    self.history.push(token);
+                    if is_stop(token) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if next.is_none() && !stop {
+                    next = Some(choices[proposals]);
+                }
+            }
+            SpecVerify::Logits(mut logits) => {
+                let vocab = self.target.config.vocab_size;
+                for i in 0..proposals {
+                    let target = if pending.is_none() && i == 0 {
+                        self.target_next.as_mut_slice()
+                    } else {
+                        let j = if pending.is_some() { i } else { i - 1 };
+                        &mut logits[j * vocab..(j + 1) * vocab]
+                    };
+                    self.sampler
+                        .distribution(target, &self.history, &mut self.target_probs);
+                    next = self
+                        .sampler
+                        .correction(self.output[i], &self.target_probs, &self.draft_probs[i]);
+                    if next.is_some() {
+                        break;
+                    }
+                    accepted += 1;
+                    self.history.push(self.output[i]);
+                    if is_stop(self.output[i]) {
+                        stop = true;
+                        break;
+                    }
+                }
+                if next.is_none() && !stop {
+                    let j = if pending.is_some() {
+                        proposals
+                    } else {
+                        proposals - 1
+                    };
+                    let bonus = &mut logits[j * vocab..(j + 1) * vocab];
+                    next = Some(
+                        self.sampler
+                            .sample(bonus, &self.history, &mut self.target_probs),
+                    );
+                }
+            }
+        }
+        self.drafted += proposals;
+        self.accepted += accepted;
+        // Roll both caches back to the committed prefix; the device rows are
+        // position addressed, so only the logical cursor moves.
+        self.target_kv.truncate(pos + accepted);
+        self.draft_kv.truncate(pos + accepted);
+        let committed = accepted + usize::from(pending.is_some());
+        if accepted < proposals {
+            // A rejected block leaves recurrent state past the committed
+            // prefix. The greedy path restores the per-row snapshot taken
+            // before row `committed` (the exact single-step state); without
+            // snapshots it replays the committed rows through the same
+            // single-step kernels. The stochastic path replays through the
+            // batched dp4a kernels.
+            if self.target.config.specialized_cpu() {
+                let mut restored = self.greedy
+                    && self
+                        .target
+                        .restore_hybrid_delta_row(committed, start + committed);
+                if !restored {
+                    if !self.target.restore_hybrid_delta() {
+                        self.finished = true;
+                        return Err(VortexError(
+                            "CUDA recurrent state rollback failed".into(),
+                        ));
+                    }
+                    if self.greedy {
+                        self.target_kv.truncate(start);
+                        for r in 0..committed {
+                            if !self.target.forward_cuda_step(
+                                batch[r],
+                                start + r,
+                                &mut self.target_kv,
+                                false,
+                                false,
+                                usize::MAX,
+                            )? {
+                                self.finished = true;
+                                return Err(VortexError(
+                                    "CUDA recurrent replay failed".into(),
+                                ));
+                            }
+                        }
+                        restored = true;
+                    }
+                }
+                if !restored {
+                    // A fully rejected first block has nothing to replay; the
+                    // snapshot restore plus the caller's KV truncation
+                    // already leave the exact block-start state.
+                    if committed > 0 {
+                        if !self
+                            .target
+                            // The stochastic replay rebuilds recurrent state
+                            // the CPU rejection sampler builds on, so it must
+                            // use the exact dp4a kernels just like the
+                            // verification.
+                            .prefill_cuda_batch(
+                                &batch[..committed],
+                                start,
+                                &mut self.target_kv,
+                                false,
+                                true,
+                            )?
+                        {
+                            self.finished = true;
+                            return Err(VortexError("CUDA recurrent replay failed".into()));
+                        }
+                    }
+                }
+            }
+            if draft_hybrid {
+                if !self.draft.restore_hybrid_delta() {
+                    self.finished = true;
+                    return Err(VortexError(
+                        "CUDA draft recurrent rollback failed".into(),
+                    ));
+                }
+                if let Some(token) = pending {
+                    if !self
+                        .draft
+                        .forward_gpu_resident(token, pos - 1, &mut self.draft_kv, false)?
+                    {
+                        self.finished = true;
+                        return Err(VortexError("CUDA draft replay failed".into()));
+                    }
+                }
+                for i in 0..accepted {
+                    if !self.draft.forward_gpu_resident(
+                        self.output[i],
+                        pos + i,
+                        &mut self.draft_kv,
+                        false,
+                    )? {
+                        self.finished = true;
+                        return Err(VortexError("CUDA draft replay failed".into()));
+                    }
+                }
+            }
+        }
+        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "[spec] pos={pos} proposals={proposals} accepted={accepted} drafts={:?} next={next:?}",
+                &self.output[..proposals]
+            );
+            if let (Some(draft), Some(verify), Some(rollback), Some(t0)) =
+                (t_draft_ms, t_verify_ms, timing.then(std::time::Instant::now), t_draft_start)
+            {
+                let _ = t0;
+                eprintln!(
+                    "[spec] timing ms: draft={draft:.2} verify={verify:.2} rollback={:.2}",
+                    rollback.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        Ok((accepted, next))
     }
 
     fn verify(
@@ -5460,6 +7156,15 @@ impl SelfSpeculativeDecoder {
         start_pos: usize,
         history: &[u32],
     ) -> Result<Vec<u32>> {
+        // One extra row over the CPU path: the verify batch also carries the
+        // bonus token of a fully accepted block.
+        let k_gpu = self.k_draft.min(kv.max_seq().saturating_sub(start_pos + 1));
+        if k_gpu > 0
+            && !model.config.specialized_cpu()
+            && model.cuda_spec_verify_ready(k_gpu + 1, start_pos, kv)
+        {
+            return self.step_gpu(model, kv, sampler, last_token, start_pos, history, k_gpu);
+        }
         let k_draft = self.k_draft.min(kv.max_seq().saturating_sub(start_pos));
         if k_draft == 0 {
             // Eviction is safe for a committed token evaluated at full depth.
@@ -5501,6 +7206,96 @@ impl SelfSpeculativeDecoder {
         self.update_acceptance(n_acc, drafts.len());
 
         self.total_drafted += drafts.len();
+        self.total_accepted += n_acc;
+        Ok(accepted)
+    }
+
+    /// Device-resident LayerSkip block: the draft chain early-exits after
+    /// `draft_layers` layers, and [last_token, d_0..d_{k-1}] is verified
+    /// through the full depth in one batched pass. A fully accepted block
+    /// also carries the bonus token from the last verified row.
+    fn step_gpu(
+        &mut self,
+        model: &mut Transformer,
+        kv: &mut KvCache,
+        sampler: &mut Sampler,
+        last_token: u32,
+        start_pos: usize,
+        history: &[u32],
+        k: usize,
+    ) -> Result<Vec<u32>> {
+        let mut drafts = Vec::with_capacity(k);
+        let mut cur = last_token;
+        for i in 0..k {
+            let draft = model
+                .forward_gpu_resident_layers_argmax(cur, start_pos + i, kv, self.draft_layers)?
+                .ok_or_else(|| VortexError("CUDA LayerSkip draft step failed".into()))?;
+            drafts.push(draft);
+            cur = draft;
+        }
+        let mut batch = Vec::with_capacity(k + 1);
+        batch.push(last_token);
+        batch.extend_from_slice(&drafts);
+        let greedy_ids = sampler.plain_greedy();
+        let penalty = SpecPenalty::none_if_identity(sampler.params());
+        let gpu_pen = penalty.as_ref().filter(|_| greedy_ids);
+        let mut full = history.to_vec();
+        full.extend_from_slice(&drafts);
+        // Row j predicts the token at start_pos + j + 1; its penalty window
+        // is the committed prefix plus the first j drafts.
+        let windows: Vec<&[u32]> = (0..=k)
+            .map(|j| &full[..(start_pos + 1 + j).min(full.len())])
+            .collect();
+        let verify = if greedy_ids {
+            // Greedy verification runs every row through the exact
+            // single-token kernel sequence so the committed tokens are
+            // bit-for-bit identical to standard greedy generation.
+            model.cuda_spec_verify_sequential(&batch, start_pos, kv, gpu_pen, &windows)?
+        } else {
+            model.cuda_spec_verify(&batch, start_pos, kv, greedy_ids, gpu_pen, &windows)?
+        }
+        .ok_or_else(|| VortexError("CUDA LayerSkip verify failed".into()))?;
+        let mut accepted = Vec::with_capacity(k + 1);
+        let mut n_acc = 0;
+        match verify {
+            SpecVerify::Ids(ids) => {
+                for i in 0..k {
+                    accepted.push(ids[i]);
+                    if ids[i] == drafts[i] {
+                        n_acc += 1;
+                    } else {
+                        kv.truncate(start_pos + i + 1);
+                        break;
+                    }
+                }
+                if n_acc == k {
+                    accepted.push(ids[k]);
+                }
+            }
+            SpecVerify::Logits(mut logits) => {
+                let vocab = model.config.vocab_size;
+                let mut local_history = history.to_vec();
+                for i in 0..k {
+                    let row = &mut logits[i * vocab..(i + 1) * vocab];
+                    let target_tok = sampler.sample(row, &local_history);
+                    accepted.push(target_tok);
+                    local_history.push(target_tok);
+                    if target_tok == drafts[i] {
+                        n_acc += 1;
+                    } else {
+                        kv.truncate(start_pos + i + 1);
+                        break;
+                    }
+                }
+                if n_acc == k {
+                    let row = &mut logits[k * vocab..(k + 1) * vocab];
+                    let bonus = sampler.sample(row, &local_history);
+                    accepted.push(bonus);
+                }
+            }
+        }
+        self.update_acceptance(n_acc, k);
+        self.total_drafted += k;
         self.total_accepted += n_acc;
         Ok(accepted)
     }
@@ -5677,47 +7472,7 @@ impl MoeScratch {
                     quantize_act_q8_k_into(x, act);
                     self.q8_k_ready = true;
                 }
-                backend
-                    .cpu
-                    .pool
-                    .parallel_rows(w.rows(), out, |first, end, dst| {
-                        let weights = &data[first * rb..end * rb];
-                        match dtype {
-                            DType::Q4_K => expert_quantized_rows(
-                                weights,
-                                rb,
-                                dst,
-                                act,
-                                vec_dot_q4_k_q8_k,
-                                vec_dot_q4_k_q8_k_2rows,
-                            ),
-                            DType::Q5_K => expert_quantized_rows(
-                                weights,
-                                rb,
-                                dst,
-                                act,
-                                vec_dot_q5_k_q8_k,
-                                vec_dot_q5_k_q8_k_2rows,
-                            ),
-                            DType::Q6_K => expert_quantized_rows(
-                                weights,
-                                rb,
-                                dst,
-                                act,
-                                vec_dot_q6_k_q8_k,
-                                vec_dot_q6_k_q8_k_2rows,
-                            ),
-                            _ => {
-                                for (row, value) in weights.chunks_exact(rb).zip(dst) {
-                                    *value = if dtype == DType::Q2_K {
-                                        vec_dot_qk_extra::<true>(row, act)
-                                    } else {
-                                        vec_dot_qk_extra::<false>(row, act)
-                                    };
-                                }
-                            }
-                        }
-                    });
+                backend.cpu.matmul_expert_k(out, w, act)?;
             }
             _ => return backend.cpu.matmul_vec(out, w, x, None),
         }
@@ -8358,16 +10113,81 @@ mod wave2b_tests {
     }
 
     #[test]
+    fn cuda_gpt2_learned_positions_biases_and_graph_match_cpu() {
+        const N: usize = 64;
+        let mut f = CpuFixture::new("gpt2", 1);
+        f.u32("embedding_length", N as u32);
+        f.u32("feed_forward_length", (2 * N) as u32);
+        f.u32("attention.head_count", 2);
+        let weights = |n, seed: u32| {
+            (0..n).map(|i| {
+                let bits = (i as u32 + 1).wrapping_mul(seed).wrapping_mul(0x9e37_79b9);
+                ((bits >> 24) as f32 - 128.0) * 0.0005
+            }).collect::<Vec<_>>()
+        };
+        f.set("token_embd.weight", &[N, 4], weights(N * 4, 11));
+        f.set("position_embd.weight", &[N, 32], weights(N * 32, 17));
+        f.set("output_norm.weight", &[N], vec![1.0; N]);
+        f.set("output_norm.bias", &[N], weights(N, 3));
+        for (name, seed) in [("attn_norm", 7), ("ffn_norm", 13)] {
+            f.layer(0, name, &[N], vec![0.9; N]);
+            f.set(&format!("blk.0.{name}.bias"), &[N], weights(N, seed));
+        }
+        for (name, cols, rows, seed) in [
+            ("attn_qkv", N, 3 * N, 19),
+            ("attn_output", N, N, 23),
+            ("ffn_up", N, 2 * N, 29),
+            ("ffn_down", 2 * N, N, 31),
+        ] {
+            f.layer(0, name, &[cols, rows], weights(cols * rows, seed));
+            f.set(&format!("blk.0.{name}.bias"), &[rows], weights(rows, seed + 2));
+        }
+        let file = test_gguf(f.meta, f.entries, f.tensors);
+        let mut cpu = Transformer::new(&file, 1).unwrap();
+        assert!(cpu.supports_resident_arch(false));
+        assert!(!cpu.supports_resident_arch(true));
+        let mut gpu = Transformer::with_backend(&file, 1, BackendKind::Cuda).unwrap();
+        if gpu.backend.cuda().is_none() {
+            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            return;
+        }
+        let res = gpu.gpu_res.as_ref().expect("GPT-2 CUDA residency");
+        assert_ne!(res.pos_embd, 0);
+        assert_eq!(res.rope_cos, 0);
+        assert!(res.prefill.is_some());
+        let mut a = cpu.new_kv_cache(32, KvDtype::F16);
+        let mut b = gpu.new_kv_cache(32, KvDtype::F16);
+        let prompt = [0, 1, 2, 3, 2, 0, 1, 1];
+        let compare = |expected: &[f32], actual: &[f32]| {
+            for (x, y) in expected.iter().zip(actual) {
+                assert!((x - y).abs() < 0.001, "CPU {x} vs CUDA {y}");
+            }
+        };
+        compare(cpu.prefill(&prompt, &mut a).unwrap(), gpu.prefill(&prompt, &mut b).unwrap());
+        compare(cpu.forward(3, 8, &mut a).unwrap(), gpu.forward(3, 8, &mut b).unwrap());
+        for (pos, token) in (9..).zip([0, 3, 1, 2, 0]) {
+            let expected = cpu.forward_greedy(token, pos, &mut a).unwrap();
+            assert_eq!(gpu.forward_gpu_resident_argmax(token, pos, &mut b).unwrap(), Some(expected));
+        }
+        compare(cpu.forward(1, 14, &mut a).unwrap(), gpu.forward(1, 14, &mut b).unwrap());
+    }
+
+    #[test]
     fn cuda_plamo3_resident_matches_cpu() {
-        check_cuda_hybrid_against_cpu(false);
+        check_cuda_hybrid_against_cpu(false, false);
     }
 
     #[test]
     fn cuda_qwen35_resident_matches_cpu_and_rewinds() {
-        check_cuda_hybrid_against_cpu(true);
+        check_cuda_hybrid_against_cpu(true, false);
     }
 
-    fn check_cuda_hybrid_against_cpu(qwen: bool) {
+    #[test]
+    fn cuda_qwen35_split_delta_matches_cpu_and_rewinds() {
+        check_cuda_hybrid_against_cpu(true, true);
+    }
+
+    fn check_cuda_hybrid_against_cpu(qwen: bool, split_delta: bool) {
         let hd = if qwen { 256 } else { 128 };
         let width = 32;
         let q_dim = 2 * hd;
@@ -8418,10 +10238,17 @@ mod wave2b_tests {
                 ] {
                     f.u32(key, value as u32);
                 }
-                let mixed = channels + heads * dk;
-                f.layer(layer, "attn_qkv_gate", &[width, mixed], weight(width * mixed, 17));
+                if split_delta {
+                    f.layer(layer, "attn_qkv", &[width, channels], weight(width * channels, 17));
+                    f.layer(layer, "attn_gate", &[width, heads * dk], weight(width * heads * dk, 43));
+                    f.layer(layer, "ssm_beta", &[width, heads], weight(width * heads, 19));
+                    f.layer(layer, "ssm_alpha", &[width, heads], weight(width * heads, 47));
+                } else {
+                    let mixed = channels + heads * dk;
+                    f.layer(layer, "attn_qkv_gate", &[width, mixed], weight(width * mixed, 17));
+                    f.layer(layer, "ssm_beta_alpha", &[width, 2 * heads], weight(2 * heads * width, 19));
+                }
                 f.layer(layer, "ssm_conv1d", &[4, channels], [0.1, -0.3, 0.4, 1.0].repeat(channels));
-                f.layer(layer, "ssm_beta_alpha", &[width, 2 * heads], weight(2 * heads * width, 19));
                 f.set("blk.0.ssm_a", &[heads], vec![-0.5, -0.9]);
                 f.set("blk.0.ssm_dt.bias", &[heads], vec![-0.2, 0.3]);
                 f.layer(layer, "ssm_norm", &[dk], vec![0.9; dk]);
@@ -8507,7 +10334,7 @@ mod wave2b_tests {
         for (i, value) in x.iter_mut().enumerate() {
             *value = (i % 13) as f32 * 0.05 - 0.3;
         }
-        for dtype in [DType::Q8_0, DType::Q4_K] {
+        for dtype in [DType::Q8_0, DType::Q4_K, DType::Q6_K] {
             for expert in 0..2 {
                 let mut bytes = vec![0; 3 * dtype.row_bytes(x.len())];
                 for block in bytes.chunks_exact_mut(dtype.row_bytes(dtype.block_size())) {
@@ -8517,6 +10344,8 @@ mod wave2b_tests {
                     block[..2].copy_from_slice(&f32_to_f16_scalar(0.01).to_le_bytes());
                     if dtype == DType::Q4_K {
                         block[2..4].copy_from_slice(&f32_to_f16_scalar(0.02).to_le_bytes());
+                    } else if dtype == DType::Q6_K {
+                        block[208..210].copy_from_slice(&f32_to_f16_scalar(-0.01).to_le_bytes());
                     }
                 }
                 let size = bytes.len();
@@ -8533,10 +10362,10 @@ mod wave2b_tests {
                 );
                 let mut expected = [0.0; 3];
                 let mut actual = [0.0; 3];
-                backend.cpu.matmul_vec(&mut expected, &w, &x, None).unwrap();
                 scratch
                     .project(&mut backend, false, &mut actual, &w, &x)
                     .unwrap();
+                backend.cpu.matmul_vec(&mut expected, &w, &x, None).unwrap();
                 assert_eq!(actual, expected);
             }
         }

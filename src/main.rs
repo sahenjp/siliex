@@ -9,7 +9,7 @@ use vortex_llm::grammar::JsonGrammar;
 use vortex_llm::photon::{self, PhotonConfig, PhotonConvertOptions};
 use vortex_llm::sampler::{Mirostat, Sampler, SamplerConfig};
 use vortex_llm::server::HttpServer;
-use vortex_llm::tokenizer::{ChatMessage, ChatRole, Tokenizer};
+use vortex_llm::tokenizer::Tokenizer;
 use vortex_llm::transformer::{
     GpuLayers, SelfSpeculativeDecoder, SpeculativeDecoder, Transformer, TransformerOptions,
 };
@@ -477,20 +477,7 @@ fn real_main() -> Result<()> {
             if self_spec > 0 && !json_mode && model.photon_config().is_some() {
                 return Err(VortexError("LayerSkip and PHOTON cannot share the same decoding session".into()));
             }
-            let mut tokens = if system_prompt.is_empty() {
-                tokenizer.encode(&prompt, true)
-            } else {
-                tokenizer.encode_chat(&[
-                    ChatMessage {
-                        role: ChatRole::System,
-                        content: &system_prompt,
-                    },
-                    ChatMessage {
-                        role: ChatRole::User,
-                        content: &prompt,
-                    },
-                ])
-            };
+            let mut tokens = tokenizer.encode_prompt(&prompt, &system_prompt);
             if tokens.is_empty() {
                 tokens.push(tokenizer.bos_id());
             }
@@ -504,15 +491,28 @@ fn real_main() -> Result<()> {
                     ));
                 }
                 drop(draft_tokenizer);
-                let mut draft = Transformer::with_options(
+                let draft_options = TransformerOptions {
+                    context_size: Some(capacity),
+                    ..Default::default()
+                };
+                // Draft on the requested backend so a CUDA target can keep the
+                // draft resident too; fall back to a CPU draft when the device
+                // cannot host a second context.
+                let mut draft = match Transformer::with_options(
                     &draft_gguf,
                     n_threads,
-                    BackendKind::Cpu,
-                    TransformerOptions {
-                        context_size: Some(capacity),
-                        ..Default::default()
-                    },
-                )?;
+                    backend_kind,
+                    draft_options.clone(),
+                ) {
+                    Ok(draft) => draft,
+                    Err(_) if backend_kind == BackendKind::Cuda => Transformer::with_options(
+                        &draft_gguf,
+                        n_threads,
+                        BackendKind::Cpu,
+                        draft_options,
+                    )?,
+                    Err(error) => return Err(error),
+                };
                 let start = Instant::now();
                 let mut decoder = SpeculativeDecoder::new(
                     &mut model, &mut draft, &tokens, sp, draft_max, capacity, kv_dtype,

@@ -25,6 +25,12 @@
     ld.param.u32 %rows, [p_rows];
     ld.param.u32 %cols, [p_cols];
     ld.param.u32 %i, [p_format];
+    // Direct MMA reads four successive pairs at K offsets 0, 8, 16, 24.
+    // Other layouts keep the original contiguous eight-element records.
+    .reg .pred %direct;
+    .reg .b32 %pair_offset;
+    setp.ge.u32 %direct, %i, 4;
+    and.b32 %i, %i, 3;
     setp.eq.u32 %q6, %i, 1;
     setp.eq.u32 %q8, %i, 2;
     setp.eq.u32 %q5, %i, 3;
@@ -43,6 +49,8 @@
 
     shr.u32 %row, %thread, 2;
     and.b32 %k_seg, %thread, 3;
+    shl.b32 %pair_offset, %k_seg, 3;
+    @%direct shl.b32 %pair_offset, %k_seg, 1;
     shl.b32 %i, %row, 2;
     selp.u32 %j, 1024, 512, %q6;
     @%q5 mov.u32 %j, 640;
@@ -76,12 +84,22 @@
     // Q4_K and Q5_K share the scale/min layout and the low nibble plane.
     shr.u32 %i, %sub, 1;
     shl.b32 %i, %i, 5;
-    mad.lo.u32 %i, %k_seg, 8, %i;
+    add.u32 %i, %pair_offset, %i;
     cvt.u64.u32 %addr, %i;
     add.u64 %addr, %w_block, %addr;
     @%q5 add.u64 %addr, %addr, 32;
+    @%direct bra PAIRS_16;
     ld.global.u32 %q, [%addr+16];
     ld.global.u32 %high, [%addr+20];
+    bra PAIRS_DONE_16;
+PAIRS_16:
+    ld.global.b16 %lo16, [%addr+16];
+    ld.global.b16 %hi16, [%addr+24];
+    mov.b32 %q, {%lo16, %hi16};
+    ld.global.b16 %lo16, [%addr+32];
+    ld.global.b16 %hi16, [%addr+40];
+    mov.b32 %high, {%lo16, %hi16};
+PAIRS_DONE_16:
     and.b32 %i, %sub, 1;
     shl.b32 %i, %i, 2;
     shr.b32 %q, %q, %i;
@@ -141,15 +159,25 @@ Q6:
     and.b32 %j, %sub, 1;
     mad.lo.u32 %j, %i, 2, %j;
     shl.b32 %j, %j, 5;
-    mad.lo.u32 %j, %k_seg, 8, %j;
+    add.u32 %j, %pair_offset, %j;
     cvt.u64.u32 %addr, %j;
     add.u64 %addr, %w_block, %addr;
-    ld.global.b16 %lo16, [%addr];
+    @%direct bra PAIRS_0;
+    ld.global.b16 %lo16, [%addr+0];
     ld.global.b16 %hi16, [%addr+2];
     mov.b32 %q, {%lo16, %hi16};
     ld.global.b16 %lo16, [%addr+4];
     ld.global.b16 %hi16, [%addr+6];
     mov.b32 %high, {%lo16, %hi16};
+    bra PAIRS_DONE_0;
+PAIRS_0:
+    ld.global.b16 %lo16, [%addr+0];
+    ld.global.b16 %hi16, [%addr+8];
+    mov.b32 %q, {%lo16, %hi16};
+    ld.global.b16 %lo16, [%addr+16];
+    ld.global.b16 %hi16, [%addr+24];
+    mov.b32 %high, {%lo16, %hi16};
+PAIRS_DONE_0:
     and.b32 %j, %sub, 2;
     shl.b32 %j, %j, 1;
     shr.b32 %q, %q, %j;
@@ -158,15 +186,25 @@ Q6:
     and.b32 %high, %high, 0x0f0f0f0f;
 
     shl.b32 %j, %i, 5;
-    mad.lo.u32 %j, %k_seg, 8, %j;
+    add.u32 %j, %pair_offset, %j;
     cvt.u64.u32 %addr, %j;
     add.u64 %addr, %w_block, %addr;
+    @%direct bra PAIRS_128;
     ld.global.b16 %lo16, [%addr+128];
     ld.global.b16 %hi16, [%addr+130];
     mov.b32 %low, {%lo16, %hi16};
     ld.global.b16 %lo16, [%addr+132];
     ld.global.b16 %hi16, [%addr+134];
     mov.b32 %bits, {%lo16, %hi16};
+    bra PAIRS_DONE_128;
+PAIRS_128:
+    ld.global.b16 %lo16, [%addr+128];
+    ld.global.b16 %hi16, [%addr+136];
+    mov.b32 %low, {%lo16, %hi16};
+    ld.global.b16 %lo16, [%addr+144];
+    ld.global.b16 %hi16, [%addr+152];
+    mov.b32 %bits, {%lo16, %hi16};
+PAIRS_DONE_128:
     and.b32 %j, %sub, 3;
     shl.b32 %j, %j, 1;
     shr.b32 %low, %low, %j;
@@ -962,5 +1000,1464 @@ SUM_SPLIT:
     mul.wide.u32 %off, %i, 2;
     add.u64 %out, %out, %off;
     st.global.b16 [%out], %half;
+    ret;
+}
+
+// Direct Q4_K/Q6_K kernel for complete 64-row groups. Four warps share
+// a 64-token tile of activations, double-buffered in shared memory. Each
+// warp decodes two 8-row weight fragments directly into MMA registers.
+// For SwiGLU the fragments come from corresponding gate and up rows.
+.visible .entry gemm_direct(
+    .param .u64 p_out, .param .u64 p_w, .param .u64 p_x, .param .u64 p_bias,
+    .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_tokens,
+    .param .u32 p_format, .param .u32 p_gated, .param .u32 p_residual,
+    .param .u32 p_out_stride
+)
+.reqntid 128
+{
+    .reg .pred %q6, %gated, %residual, %bias_on, %more, %p;
+    .reg .b32 %thread, %lane, %warp, %r, %seg, %row, %tok, %base, %cols, %rows, %tokens;
+    .reg .b32 %i, %j, %k, %end, %tiles, %stride, %bytes, %size0, %size1;
+    .reg .b32 %store, %load, %frag, %stage, %tile, %part, %splits;
+    .reg .b64 %out, %w, %x, %bias, %off, %addr, %hi, %delta, %step;
+    .reg .b64 %w0, %w1, %sc0, %sc1;
+    .reg .b32 %code<4>, %s<2>, %scale<2>, %min<2>, %a<4>, %b<8>, %h<16>;
+    .reg .b16 %lo, %high;
+    .reg .f32 %c<32>, %f<4>;
+
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %w, [p_w];
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %bias, [p_bias];
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %tokens, [p_tokens];
+    ld.param.u32 %i, [p_format];
+    setp.eq.u32 %q6, %i, 1;
+    ld.param.u32 %i, [p_gated];
+    setp.ne.u32 %gated, %i, 0;
+    selp.u32 %bytes, 1152, 640, %q6;
+    cvt.u64.u32 %step, %bytes;
+    mov.u32 %thread, %tid.x;
+    shr.u32 %warp, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %r, %lane, 2;
+    and.b32 %seg, %lane, 3;
+    // Adjacent CTAs reuse the same packed weights across token tiles.
+    mov.u32 %base, %ctaid.x;
+    shl.b32 %base, %base, 6;
+    mov.u32 %row, %ctaid.y;
+    mad.lo.u32 %row, %row, 4, %warp;
+    selp.u32 %i, 8, 16, %gated;
+    mul.lo.u32 %row, %row, %i;
+
+    // Split boundaries are in units of 64 input columns.
+    mov.u32 %part, %ctaid.z;
+    mov.u32 %splits, %nctaid.z;
+    shr.u32 %tiles, %cols, 6;
+    mul.lo.u32 %k, %tiles, %part;
+    div.u32 %k, %k, %splits;
+    shl.b32 %k, %k, 1;
+    add.u32 %end, %part, 1;
+    mul.lo.u32 %end, %end, %tiles;
+    div.u32 %end, %end, %splits;
+    shl.b32 %end, %end, 1;
+    shl.b32 %tiles, %tiles, 1;
+    mul.lo.u32 %i, %tokens, %rows;
+    mul.wide.u32 %off, %i, 4;
+    cvt.u64.u32 %addr, %part;
+    mul.lo.u64 %off, %off, %addr;
+    add.u64 %out, %out, %off;
+
+    shr.u32 %i, %row, 5;
+    mad.lo.u32 %i, %i, %tiles, %k;
+    mul.wide.u32 %off, %i, %bytes;
+    add.u64 %w, %w, %off;
+    and.b32 %i, %row, 31;
+    add.u32 %i, %i, %r;
+    selp.u32 %j, 1024, 512, %q6;
+    mad.lo.u32 %j, %i, 4, %j;
+    cvt.u64.u32 %off, %j;
+    add.u64 %sc0, %w, %off;
+    mad.lo.u32 %i, %i, 4, %seg;
+    selp.u32 %j, 8, 4, %q6;
+    mul.wide.u32 %off, %i, %j;
+    add.u64 %w0, %w, %off;
+    selp.u64 %delta, 256, 128, %q6;
+    add.u64 %w1, %w0, %delta;
+    add.u64 %sc1, %sc0, 32;
+    @!%gated bra DIRECT_X;
+    shr.u32 %i, %rows, 6;
+    mul.lo.u32 %i, %i, %tiles;
+    mul.wide.u32 %delta, %i, %bytes;
+    add.u64 %w1, %w0, %delta;
+    add.u64 %sc1, %sc0, %delta;
+DIRECT_X:
+    // XOR each 16-byte segment with row bits 1:2 to avoid bank conflicts.
+    shr.u32 %i, %thread, 2;
+    bfe.u32 %j, %i, 1, 2;
+    xor.b32 %j, %j, %seg;
+    shl.b32 %j, %j, 4;
+    mad.lo.u32 %store, %i, 64, %j;
+    mov.u32 %tile, gemm_tiles;
+    add.u32 %store, %store, %tile;
+    add.u32 %i, %i, %base;
+    setp.lt.u32 %p, %i, %tokens;
+    selp.u32 %size0, 16, 0, %p;
+    add.u32 %j, %i, 32;
+    setp.lt.u32 %p, %j, %tokens;
+    selp.u32 %size1, 16, 0, %p;
+    mul.lo.u32 %i, %i, %cols;
+    mad.lo.u32 %i, %seg, 8, %i;
+    mad.lo.u32 %i, %k, 32, %i;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %cols, 64;
+    add.u64 %hi, %x, %off;
+    and.b32 %i, %lane, 15;
+    bfe.u32 %j, %i, 1, 2;
+    shr.u32 %frag, %lane, 4;
+    xor.b32 %j, %j, %frag;
+    shl.b32 %j, %j, 4;
+    mad.lo.u32 %load, %i, 64, %j;
+    add.u32 %load, %load, %tile;
+    cp.async.cg.shared.global [%store], [%x], 16, %size0;
+    cp.async.cg.shared.global [%store+2048], [%hi], 16, %size1;
+    cp.async.commit_group;
+    mov.f32 %c0, 0f00000000;
+    mov.f32 %c1, 0f00000000;
+    mov.f32 %c2, 0f00000000;
+    mov.f32 %c3, 0f00000000;
+    mov.f32 %c4, 0f00000000;
+    mov.f32 %c5, 0f00000000;
+    mov.f32 %c6, 0f00000000;
+    mov.f32 %c7, 0f00000000;
+    mov.f32 %c8, 0f00000000;
+    mov.f32 %c9, 0f00000000;
+    mov.f32 %c10, 0f00000000;
+    mov.f32 %c11, 0f00000000;
+    mov.f32 %c12, 0f00000000;
+    mov.f32 %c13, 0f00000000;
+    mov.f32 %c14, 0f00000000;
+    mov.f32 %c15, 0f00000000;
+    mov.f32 %c16, 0f00000000;
+    mov.f32 %c17, 0f00000000;
+    mov.f32 %c18, 0f00000000;
+    mov.f32 %c19, 0f00000000;
+    mov.f32 %c20, 0f00000000;
+    mov.f32 %c21, 0f00000000;
+    mov.f32 %c22, 0f00000000;
+    mov.f32 %c23, 0f00000000;
+    mov.f32 %c24, 0f00000000;
+    mov.f32 %c25, 0f00000000;
+    mov.f32 %c26, 0f00000000;
+    mov.f32 %c27, 0f00000000;
+    mov.f32 %c28, 0f00000000;
+    mov.f32 %c29, 0f00000000;
+    mov.f32 %c30, 0f00000000;
+    mov.f32 %c31, 0f00000000;
+
+    // Bound rounding error by promoting every 128 columns for Q4_K,
+    // every 32 for Q6_K, and on the last step of a short split.
+    .reg .b32 %period;
+    selp.u32 %period, 1, 4, %q6;
+DIRECT_GROUP:
+    add.u32 %stage, %k, %period;
+    min.u32 %stage, %stage, %end;
+    mov.b32 %h0, 0;
+    mov.b32 %h1, 0;
+    mov.b32 %h2, 0;
+    mov.b32 %h3, 0;
+    mov.b32 %h4, 0;
+    mov.b32 %h5, 0;
+    mov.b32 %h6, 0;
+    mov.b32 %h7, 0;
+    mov.b32 %h8, 0;
+    mov.b32 %h9, 0;
+    mov.b32 %h10, 0;
+    mov.b32 %h11, 0;
+    mov.b32 %h12, 0;
+    mov.b32 %h13, 0;
+    mov.b32 %h14, 0;
+    mov.b32 %h15, 0;
+
+DIRECT_K:
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %more, %k, %end;
+    ld.global.b32 %s0, [%sc0];
+    ld.global.b32 %s1, [%sc1];
+    @%q6 bra DIRECT_Q6;
+    ld.global.b32 %code0, [%w0];
+    ld.global.b32 %code2, [%w1];
+    mov.b32 %j, 0x64006400;
+    mov.b32 {%lo, %high}, %s0;
+    mov.b32 %scale0, {%lo, %lo};
+    mov.b32 %min0, {%high, %high};
+    lop3.b32 %b0, %code0, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b0, %b0, %j;
+    fma.rn.f16x2 %b0, %b0, %scale0, %min0;
+    shr.b32 %i, %code0, 4;
+    lop3.b32 %b1, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b1, %b1, %j;
+    fma.rn.f16x2 %b1, %b1, %scale0, %min0;
+    shr.b32 %i, %code0, 8;
+    lop3.b32 %b2, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b2, %b2, %j;
+    fma.rn.f16x2 %b2, %b2, %scale0, %min0;
+    shr.b32 %i, %code0, 12;
+    lop3.b32 %b3, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b3, %b3, %j;
+    fma.rn.f16x2 %b3, %b3, %scale0, %min0;
+    mov.b32 {%lo, %high}, %s1;
+    mov.b32 %scale1, {%lo, %lo};
+    mov.b32 %min1, {%high, %high};
+    lop3.b32 %b4, %code2, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b4, %b4, %j;
+    fma.rn.f16x2 %b4, %b4, %scale1, %min1;
+    shr.b32 %i, %code2, 4;
+    lop3.b32 %b5, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b5, %b5, %j;
+    fma.rn.f16x2 %b5, %b5, %scale1, %min1;
+    shr.b32 %i, %code2, 8;
+    lop3.b32 %b6, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b6, %b6, %j;
+    fma.rn.f16x2 %b6, %b6, %scale1, %min1;
+    shr.b32 %i, %code2, 12;
+    lop3.b32 %b7, %i, 0x000f000f, 0x64006400, 0xea;
+    sub.rn.f16x2 %b7, %b7, %j;
+    fma.rn.f16x2 %b7, %b7, %scale1, %min1;
+    bra DIRECT_READY;
+DIRECT_Q6:
+    ld.global.v2.b32 {%code0, %code1}, [%w0];
+    ld.global.v2.b32 {%code2, %code3}, [%w1];
+    mov.b32 %j, 0x64206420;
+    mov.b32 {%lo, %high}, %s0;
+    mov.b32 %scale0, {%lo, %lo};
+    mov.b32 %min0, {%high, %high};
+    prmt.b32 %b0, %code0, 0x64646464, 0x4140;
+    sub.rn.f16x2 %b0, %b0, %j;
+    mul.f16x2 %b0, %b0, %scale0;
+    prmt.b32 %b1, %code0, 0x64646464, 0x4342;
+    sub.rn.f16x2 %b1, %b1, %j;
+    mul.f16x2 %b1, %b1, %scale0;
+    prmt.b32 %b2, %code1, 0x64646464, 0x4140;
+    sub.rn.f16x2 %b2, %b2, %j;
+    mul.f16x2 %b2, %b2, %min0;
+    prmt.b32 %b3, %code1, 0x64646464, 0x4342;
+    sub.rn.f16x2 %b3, %b3, %j;
+    mul.f16x2 %b3, %b3, %min0;
+    mov.b32 {%lo, %high}, %s1;
+    mov.b32 %scale1, {%lo, %lo};
+    mov.b32 %min1, {%high, %high};
+    prmt.b32 %b4, %code2, 0x64646464, 0x4140;
+    sub.rn.f16x2 %b4, %b4, %j;
+    mul.f16x2 %b4, %b4, %scale1;
+    prmt.b32 %b5, %code2, 0x64646464, 0x4342;
+    sub.rn.f16x2 %b5, %b5, %j;
+    mul.f16x2 %b5, %b5, %scale1;
+    prmt.b32 %b6, %code3, 0x64646464, 0x4140;
+    sub.rn.f16x2 %b6, %b6, %j;
+    mul.f16x2 %b6, %b6, %min1;
+    prmt.b32 %b7, %code3, 0x64646464, 0x4342;
+    sub.rn.f16x2 %b7, %b7, %j;
+    mul.f16x2 %b7, %b7, %min1;
+DIRECT_READY:
+    add.u64 %w0, %w0, %step;
+    add.u64 %w1, %w1, %step;
+    add.u64 %sc0, %sc0, %step;
+    add.u64 %sc1, %sc1, %step;
+    // Wait for the current activation tile. All warps must finish reading
+    // the previous buffer before any warp starts overwriting it.
+    cp.async.wait_group 0;
+    bar.sync 0;
+    xor.b32 %store, %store, 4096;
+    add.u64 %x, %x, 64;
+    add.u64 %hi, %hi, 64;
+    @%more cp.async.cg.shared.global [%store], [%x], 16, %size0;
+    @%more cp.async.cg.shared.global [%store+2048], [%hi], 16, %size1;
+    cp.async.commit_group;
+    mov.u32 %frag, %load;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+0];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h0, %h1}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%h0, %h1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h2, %h3}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%h2, %h3};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+1024];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h4, %h5}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%h4, %h5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h6, %h7}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%h6, %h7};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+2048];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h8, %h9}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%h8, %h9};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h10, %h11}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%h10, %h11};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+3072];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h12, %h13}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%h12, %h13};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h14, %h15}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%h14, %h15};
+    xor.b32 %frag, %frag, 32;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+0];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h0, %h1}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%h0, %h1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h2, %h3}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%h2, %h3};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+1024];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h4, %h5}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%h4, %h5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h6, %h7}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%h6, %h7};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+2048];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h8, %h9}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%h8, %h9};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h10, %h11}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%h10, %h11};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%frag+3072];
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h12, %h13}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%h12, %h13};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16
+        {%h14, %h15}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%h14, %h15};
+    xor.b32 %load, %load, 4096;
+    setp.lt.u32 %p, %k, %stage;
+    @%p bra DIRECT_K;
+
+    mov.b32 {%lo, %high}, %h0;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c0, %c0, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c1, %c1, %f1;
+    mov.b32 {%lo, %high}, %h1;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c2, %c2, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c3, %c3, %f1;
+    mov.b32 {%lo, %high}, %h2;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c4, %c4, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c5, %c5, %f1;
+    mov.b32 {%lo, %high}, %h3;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c6, %c6, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c7, %c7, %f1;
+    mov.b32 {%lo, %high}, %h4;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c8, %c8, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c9, %c9, %f1;
+    mov.b32 {%lo, %high}, %h5;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c10, %c10, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c11, %c11, %f1;
+    mov.b32 {%lo, %high}, %h6;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c12, %c12, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c13, %c13, %f1;
+    mov.b32 {%lo, %high}, %h7;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c14, %c14, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c15, %c15, %f1;
+    mov.b32 {%lo, %high}, %h8;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c16, %c16, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c17, %c17, %f1;
+    mov.b32 {%lo, %high}, %h9;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c18, %c18, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c19, %c19, %f1;
+    mov.b32 {%lo, %high}, %h10;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c20, %c20, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c21, %c21, %f1;
+    mov.b32 {%lo, %high}, %h11;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c22, %c22, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c23, %c23, %f1;
+    mov.b32 {%lo, %high}, %h12;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c24, %c24, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c25, %c25, %f1;
+    mov.b32 {%lo, %high}, %h13;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c26, %c26, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c27, %c27, %f1;
+    mov.b32 {%lo, %high}, %h14;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c28, %c28, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c29, %c29, %f1;
+    mov.b32 {%lo, %high}, %h15;
+    cvt.f32.f16 %f0, %lo;
+    add.f32 %c30, %c30, %f0;
+    cvt.f32.f16 %f1, %high;
+    add.f32 %c31, %c31, %f1;
+    @%more bra DIRECT_GROUP;
+
+    // Each lane owns pairs of adjacent output channels in eight tokens.
+    ld.param.u32 %stride, [p_out_stride];
+    mad.lo.u32 %row, %seg, 2, %row;
+    add.u32 %tok, %base, %r;
+    mad.lo.u32 %i, %tok, %stride, %row;
+    @%gated bra DIRECT_SILU;
+    ld.param.u32 %j, [p_residual];
+    setp.ne.u32 %residual, %j, 0;
+    setp.ne.u64 %bias_on, %bias, 0;
+    mul.wide.u32 %off, %row, 4;
+    add.u64 %bias, %bias, %off;
+    mov.f32 %f0, 0f00000000;
+    mov.f32 %f1, 0f00000000;
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    @%bias_on ld.global.v2.f32 {%f0, %f1}, [%bias];
+    @%bias_on ld.global.v2.f32 {%f2, %f3}, [%bias+32];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+    mul.wide.u32 %step, %stride, 32;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c0, %c0, %f0;
+    add.f32 %c1, %c1, %f1;
+    st.global.v2.f32 [%out+0], {%c0, %c1};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c4, %c4, %f2;
+    add.f32 %c5, %c5, %f3;
+    st.global.v2.f32 [%out+32], {%c4, %c5};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c2, %c2, %f0;
+    add.f32 %c3, %c3, %f1;
+    st.global.v2.f32 [%out+0], {%c2, %c3};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c6, %c6, %f2;
+    add.f32 %c7, %c7, %f3;
+    st.global.v2.f32 [%out+32], {%c6, %c7};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c8, %c8, %f0;
+    add.f32 %c9, %c9, %f1;
+    st.global.v2.f32 [%out+0], {%c8, %c9};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c12, %c12, %f2;
+    add.f32 %c13, %c13, %f3;
+    st.global.v2.f32 [%out+32], {%c12, %c13};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c10, %c10, %f0;
+    add.f32 %c11, %c11, %f1;
+    st.global.v2.f32 [%out+0], {%c10, %c11};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c14, %c14, %f2;
+    add.f32 %c15, %c15, %f3;
+    st.global.v2.f32 [%out+32], {%c14, %c15};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c16, %c16, %f0;
+    add.f32 %c17, %c17, %f1;
+    st.global.v2.f32 [%out+0], {%c16, %c17};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c20, %c20, %f2;
+    add.f32 %c21, %c21, %f3;
+    st.global.v2.f32 [%out+32], {%c20, %c21};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c18, %c18, %f0;
+    add.f32 %c19, %c19, %f1;
+    st.global.v2.f32 [%out+0], {%c18, %c19};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c22, %c22, %f2;
+    add.f32 %c23, %c23, %f3;
+    st.global.v2.f32 [%out+32], {%c22, %c23};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c24, %c24, %f0;
+    add.f32 %c25, %c25, %f1;
+    st.global.v2.f32 [%out+0], {%c24, %c25};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c28, %c28, %f2;
+    add.f32 %c29, %c29, %f3;
+    st.global.v2.f32 [%out+32], {%c28, %c29};
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    @%residual ld.global.v2.f32 {%f0, %f1}, [%out+0];
+    add.f32 %c26, %c26, %f0;
+    add.f32 %c27, %c27, %f1;
+    st.global.v2.f32 [%out+0], {%c26, %c27};
+    @%residual ld.global.v2.f32 {%f2, %f3}, [%out+32];
+    add.f32 %c30, %c30, %f2;
+    add.f32 %c31, %c31, %f3;
+    st.global.v2.f32 [%out+32], {%c30, %c31};
+    ret;
+
+DIRECT_SILU:
+    // Store a single FP16 row for the down projection.
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %out, %out, %off;
+    mul.wide.u32 %step, %stride, 16;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c0, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c0, %f0;
+    mul.f32 %f0, %f0, %c4;
+    mul.f32 %f1, %c1, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c1, %f1;
+    mul.f32 %f1, %f1, %c5;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c2, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c2, %f0;
+    mul.f32 %f0, %f0, %c6;
+    mul.f32 %f1, %c3, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c3, %f1;
+    mul.f32 %f1, %f1, %c7;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c8, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c8, %f0;
+    mul.f32 %f0, %f0, %c12;
+    mul.f32 %f1, %c9, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c9, %f1;
+    mul.f32 %f1, %f1, %c13;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c10, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c10, %f0;
+    mul.f32 %f0, %f0, %c14;
+    mul.f32 %f1, %c11, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c11, %f1;
+    mul.f32 %f1, %f1, %c15;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c16, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c16, %f0;
+    mul.f32 %f0, %f0, %c20;
+    mul.f32 %f1, %c17, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c17, %f1;
+    mul.f32 %f1, %f1, %c21;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c18, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c18, %f0;
+    mul.f32 %f0, %f0, %c22;
+    mul.f32 %f1, %c19, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c19, %f1;
+    mul.f32 %f1, %f1, %c23;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c24, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c24, %f0;
+    mul.f32 %f0, %f0, %c28;
+    mul.f32 %f1, %c25, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c25, %f1;
+    mul.f32 %f1, %f1, %c29;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    add.u64 %out, %out, %step;
+    add.u32 %tok, %tok, 8;
+    setp.ge.u32 %p, %tok, %tokens;
+    @%p ret;
+    mul.f32 %f0, %c26, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f0, %f0;
+    add.f32 %f0, %f0, 0f3F800000;
+    rcp.approx.ftz.f32 %f0, %f0;
+    mul.f32 %f0, %c26, %f0;
+    mul.f32 %f0, %f0, %c30;
+    mul.f32 %f1, %c27, 0fBFB8AA3B;
+    ex2.approx.ftz.f32 %f1, %f1;
+    add.f32 %f1, %f1, 0f3F800000;
+    rcp.approx.ftz.f32 %f1, %f1;
+    mul.f32 %f1, %c27, %f1;
+    mul.f32 %f1, %f1, %c31;
+    cvt.rn.f16x2.f32 %j, %f1, %f0;
+    st.global.b32 [%out], %j;
+    ret;
+}
+
+// Causal FlashAttention. Two warps own 16 queries each and share each
+// 32-key tile. QK and PV use FP16 Tensor Core operands and FP32 accumulators.
+// Shared rows XOR the 16-byte segment with the low three row bits so each
+// ldmatrix instruction can read eight rows without bank conflicts.
+.extern .shared .align 512 .b8 fa_tiles[];
+
+.visible .entry flash_prefill_tiled_f16(
+    .param .u64 p_out, .param .u64 p_q, .param .u64 p_k, .param .u64 p_v,
+    .param .u32 p_layer, .param .u32 p_start, .param .u32 p_nh, .param .u32 p_nhkv,
+    .param .u32 p_max_seq, .param .u32 p_hd, .param .f32 p_scale_log2e,
+    .param .u32 p_window, .param .u32 p_batch, .param .f32 p_cap
+)
+.reqntid 64
+{
+    .reg .pred %p, %wide, %has_window, %mask, %tail, %split_v;
+    .reg .b32 %head, %nh, %nhkv, %hd, %stride, %start, %batch, %seq, %window;
+    .reg .b32 %thread, %warp, %lane, %lane_row, %lane_col, %q0, %q1, %q_base;
+    .reg .b32 %lo0, %hi0, %lo1, %hi1, %key, %key_end, %key_col, %s, %r, %i, %j, %dim;
+    .reg .b32 %segments, %segment_shift, %segment_mask, %size;
+    .reg .b32 %q_addr, %k_addr, %v_addr, %q_sh, %k_sh, %v_sh;
+    .reg .b32 %v_part, %v_stride;
+    .reg .b32 %packed<4>, %a<4>, %b<4>, %pfrag<8>;
+    .reg .b64 %q, %k, %v, %out, %q_out0, %q_out1, %kv_off, %off, %src, %dst;
+    .reg .f32 %scale, %m0, %m1, %l0, %l1, %max0, %max1, %alpha0, %alpha1;
+    .reg .f32 %f<8>, %score<16>, %acc<64>;
+
+    ld.param.u64 %q, [p_q]; ld.param.u64 %k, [p_k]; ld.param.u64 %v, [p_v];
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %nh, [p_nh]; ld.param.u32 %nhkv, [p_nhkv];
+    ld.param.u32 %hd, [p_hd]; ld.param.u32 %start, [p_start];
+    ld.param.u32 %batch, [p_batch]; ld.param.u32 %window, [p_window];
+    .reg .f32 %cap;
+    .reg .pred %capped;
+    ld.param.f32 %scale, [p_scale_log2e];
+    ld.param.f32 %cap, [p_cap];
+    setp.gt.f32 %capped, %cap, 0f00000000;
+    mov.u32 %head, %ctaid.x;
+    // Schedule long causal tiles first to limit the final wave of work.
+    mov.u32 %q_base, %nctaid.y;
+    sub.u32 %q_base, %q_base, 1;
+    mov.u32 %i, %ctaid.y;
+    sub.u32 %q_base, %q_base, %i;
+    shl.b32 %q_base, %q_base, 5;
+    mov.u32 %thread, %tid.x;
+    shr.u32 %warp, %thread, 5;
+    and.b32 %lane, %thread, 31;
+    shr.u32 %lane_row, %lane, 2;
+    and.b32 %lane_col, %lane, 3;
+    shl.b32 %lane_col, %lane_col, 1;
+    shl.b32 %stride, %hd, 1;
+    shr.u32 %segments, %hd, 3;
+    sub.u32 %segment_mask, %segments, 1;
+    shl.b32 %size, %segments, 5;
+    setp.ge.u32 %wide, %hd, 128;
+    setp.eq.u32 %split_v, %hd, 256;
+    selp.u32 %segment_shift, 4, 3, %wide;
+    @%split_v mov.u32 %segment_shift, 5;
+    // Wide heads reuse the 128-value PV fragment layout in two CTAs.
+    mov.u32 %v_part, %ctaid.z;
+    min.u32 %v_stride, %stride, 256;
+    setp.ne.u32 %has_window, %window, 0;
+
+    // Q is token-major. The cache is [layer, KV head, position, coordinate].
+    mad.lo.u32 %i, %q_base, %nh, %head;
+    mul.wide.u32 %off, %i, %hd; shl.b64 %off, %off, 2;
+    add.u64 %q, %q, %off; add.u64 %out, %out, %off;
+    mul.wide.u32 %off, %v_part, 512; add.u64 %out, %out, %off;
+    div.u32 %i, %nh, %nhkv;
+    div.u32 %i, %head, %i;
+    ld.param.u32 %j, [p_layer];
+    mad.lo.u32 %i, %j, %nhkv, %i;
+    ld.param.u32 %j, [p_max_seq];
+    mul.wide.u32 %off, %i, %j;
+    cvt.u64.u32 %src, %stride;
+    mul.lo.u64 %off, %off, %src;
+    add.u64 %k, %k, %off; add.u64 %v, %v, %off;
+    mul.lo.u32 %nh, %nh, %hd; // Q and output row stride, in FP32 elements
+
+    add.u32 %seq, %start, %batch;
+    add.u32 %key_end, %q_base, 32;
+    add.u32 %key_end, %key_end, %start;
+    min.u32 %key_end, %key_end, %seq;
+    mov.u32 %key, 0;
+    @%has_window add.u32 %i, %q_base, %start;
+    @%has_window add.u32 %i, %i, 1;
+    @%has_window min.u32 %key, %i, %window;
+    @%has_window sub.u32 %key, %i, %key;
+    and.b32 %key, %key, -32;
+
+    // Stage Q once in the same swizzled layout as K and V.
+    mov.u32 %q_sh, fa_tiles;
+    shl.b32 %i, %size, 4;
+    add.u32 %k_sh, %q_sh, %i; add.u32 %v_sh, %k_sh, %i;
+    mov.u32 %s, %thread;
+FA_LOAD_Q:
+    shr.u32 %r, %s, %segment_shift;
+    and.b32 %i, %s, %segment_mask;
+    add.u32 %j, %q_base, %r;
+    setp.lt.u32 %p, %j, %batch;
+    mov.b32 %packed0, 0; mov.b32 %packed1, 0;
+    mov.b32 %packed2, 0; mov.b32 %packed3, 0;
+    @!%p bra FA_WRITE_Q;
+    shl.b32 %j, %i, 3;
+    mad.lo.u32 %j, %r, %nh, %j;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %src, %q, %off;
+    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%src];
+    ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%src+16];
+    cvt.rn.f16x2.f32 %packed0, %f1, %f0;
+    cvt.rn.f16x2.f32 %packed1, %f3, %f2;
+    cvt.rn.f16x2.f32 %packed2, %f5, %f4;
+    cvt.rn.f16x2.f32 %packed3, %f7, %f6;
+FA_WRITE_Q:
+    and.b32 %j, %r, 7;
+    xor.b32 %i, %i, %j;
+    shl.b32 %i, %i, 4;
+    mad.lo.u32 %i, %r, %stride, %i;
+    add.u32 %i, %q_sh, %i;
+    st.shared.v4.b32 [%i], {%packed0, %packed1, %packed2, %packed3};
+    add.u32 %s, %s, 64;
+    setp.lt.u32 %p, %s, %size;
+    @%p bra FA_LOAD_Q;
+
+    // Each four-lane group owns two query rows, eight apart.
+    mad.lo.u32 %q0, %warp, 16, %lane_row;
+    add.u32 %q1, %q0, 8;
+    add.u32 %j, %q_base, %start;
+    add.u32 %hi0, %j, %q0; add.u32 %hi1, %j, %q1;
+    add.u32 %hi0, %hi0, 1; add.u32 %hi1, %hi1, 1;
+    mov.u32 %lo0, 0; mov.u32 %lo1, 0;
+    @%has_window min.u32 %lo0, %hi0, %window;
+    @%has_window min.u32 %lo1, %hi1, %window;
+    @%has_window sub.u32 %lo0, %hi0, %lo0;
+    @%has_window sub.u32 %lo1, %hi1, %lo1;
+    mov.f32 %m0, 0fFF7FFFFF; mov.f32 %m1, 0fFF7FFFFF;
+    mov.f32 %l0, 0f00000000; mov.f32 %l1, 0f00000000;
+    mov.f32 %acc0, 0f00000000; mov.f32 %acc1, 0f00000000;
+    mov.f32 %acc2, 0f00000000; mov.f32 %acc3, 0f00000000;
+    mov.f32 %acc4, 0f00000000; mov.f32 %acc5, 0f00000000;
+    mov.f32 %acc6, 0f00000000; mov.f32 %acc7, 0f00000000;
+    mov.f32 %acc8, 0f00000000; mov.f32 %acc9, 0f00000000;
+    mov.f32 %acc10, 0f00000000; mov.f32 %acc11, 0f00000000;
+    mov.f32 %acc12, 0f00000000; mov.f32 %acc13, 0f00000000;
+    mov.f32 %acc14, 0f00000000; mov.f32 %acc15, 0f00000000;
+    mov.f32 %acc16, 0f00000000; mov.f32 %acc17, 0f00000000;
+    mov.f32 %acc18, 0f00000000; mov.f32 %acc19, 0f00000000;
+    mov.f32 %acc20, 0f00000000; mov.f32 %acc21, 0f00000000;
+    mov.f32 %acc22, 0f00000000; mov.f32 %acc23, 0f00000000;
+    mov.f32 %acc24, 0f00000000; mov.f32 %acc25, 0f00000000;
+    mov.f32 %acc26, 0f00000000; mov.f32 %acc27, 0f00000000;
+    mov.f32 %acc28, 0f00000000; mov.f32 %acc29, 0f00000000;
+    mov.f32 %acc30, 0f00000000; mov.f32 %acc31, 0f00000000;
+    mov.f32 %acc32, 0f00000000; mov.f32 %acc33, 0f00000000;
+    mov.f32 %acc34, 0f00000000; mov.f32 %acc35, 0f00000000;
+    mov.f32 %acc36, 0f00000000; mov.f32 %acc37, 0f00000000;
+    mov.f32 %acc38, 0f00000000; mov.f32 %acc39, 0f00000000;
+    mov.f32 %acc40, 0f00000000; mov.f32 %acc41, 0f00000000;
+    mov.f32 %acc42, 0f00000000; mov.f32 %acc43, 0f00000000;
+    mov.f32 %acc44, 0f00000000; mov.f32 %acc45, 0f00000000;
+    mov.f32 %acc46, 0f00000000; mov.f32 %acc47, 0f00000000;
+    mov.f32 %acc48, 0f00000000; mov.f32 %acc49, 0f00000000;
+    mov.f32 %acc50, 0f00000000; mov.f32 %acc51, 0f00000000;
+    mov.f32 %acc52, 0f00000000; mov.f32 %acc53, 0f00000000;
+    mov.f32 %acc54, 0f00000000; mov.f32 %acc55, 0f00000000;
+    mov.f32 %acc56, 0f00000000; mov.f32 %acc57, 0f00000000;
+    mov.f32 %acc58, 0f00000000; mov.f32 %acc59, 0f00000000;
+    mov.f32 %acc60, 0f00000000; mov.f32 %acc61, 0f00000000;
+    mov.f32 %acc62, 0f00000000; mov.f32 %acc63, 0f00000000;
+
+    // Invariant Q and K fragment addresses. An x4 K load pairs the
+    // first eight keys with the next eight in lanes 16 through 31.
+    .reg .b32 %q_frag, %k_frag, %k_half;
+    @!%split_v mov.u32 %v_sh, %k_sh;
+    @!%split_v mov.u32 %k_sh, %q_sh;
+    and.b32 %r, %lane, 15;
+    mad.lo.u32 %r, %warp, 16, %r;
+    shr.u32 %s, %lane, 4;
+    and.b32 %j, %lane, 7;
+    xor.b32 %i, %s, %j;
+    shl.b32 %i, %i, 4;
+    mad.lo.u32 %q_frag, %r, %stride, %i;
+    add.u32 %q_frag, %q_frag, %q_sh;
+    mad.lo.u32 %r, %s, 8, %j;
+    bfe.u32 %s, %lane, 3, 1;
+    xor.b32 %s, %s, %j;
+    shl.b32 %s, %s, 4;
+    mad.lo.u32 %k_frag, %r, %stride, %s;
+    add.u32 %k_frag, %k_frag, %k_sh;
+    shl.b32 %k_half, %stride, 4;
+    // Retain Q fragments across tiles. Once both warps have read their
+    // queries, reuse the Q slab for K. A split 256-wide head still needs
+    // the original shared Q tile to limit register pressure.
+    .reg .b32 %query<32>;
+    @%split_v bra FA_Q_READY;
+    bar.sync 0;
+    xor.b32 %q_addr, %q_frag, 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query0, %query1, %query2, %query3}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 32;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query4, %query5, %query6, %query7}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 64;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query8, %query9, %query10, %query11}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 96;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query12, %query13, %query14, %query15}, [%q_addr];
+    @!%wide bra FA_Q_BARRIER;
+    xor.b32 %q_addr, %q_frag, 128;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query16, %query17, %query18, %query19}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 160;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query20, %query21, %query22, %query23}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 192;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query24, %query25, %query26, %query27}, [%q_addr];
+    xor.b32 %q_addr, %q_frag, 224;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%query28, %query29, %query30, %query31}, [%q_addr];
+FA_Q_BARRIER:
+    bar.sync 0;
+FA_Q_READY:
+
+
+    // In a full 128-dimensional tile, 64 lanes copy four rows at
+    // a time. Advancing four rows toggles bit 6 of the swizzled address.
+    .reg .pred %hd128, %full128;
+    .reg .b32 %even, %odd;
+    setp.eq.u32 %hd128, %hd, 128;
+    shr.u32 %r, %thread, 4;
+    xor.b32 %even, %thread, %r;
+    shl.b32 %even, %even, 4;
+    xor.b32 %odd, %even, 64;
+    .reg .b64 %lane_off;
+    mul.wide.u32 %lane_off, %thread, 16;
+FA_KEY_TILE:
+    add.u32 %i, %key, 32;
+    setp.le.and.u32 %full128, %i, %key_end, %hd128;
+    @!%full128 bra FA_GENERIC_KV;
+    mul.wide.u32 %kv_off, %key, 256;
+    add.u64 %kv_off, %kv_off, %lane_off;
+    add.u64 %src, %k, %kv_off;
+    add.u64 %dst, %v, %kv_off;
+    // Queue K separately so QK can start while V is still in flight.
+    add.u32 %k_addr, %k_sh, %even;
+    add.u32 %v_addr, %k_sh, %odd;
+    cp.async.cg.shared.global [%k_addr+0], [%src+0], 16;
+    cp.async.cg.shared.global [%v_addr+1024], [%src+1024], 16;
+    cp.async.cg.shared.global [%k_addr+2048], [%src+2048], 16;
+    cp.async.cg.shared.global [%v_addr+3072], [%src+3072], 16;
+    cp.async.cg.shared.global [%k_addr+4096], [%src+4096], 16;
+    cp.async.cg.shared.global [%v_addr+5120], [%src+5120], 16;
+    cp.async.cg.shared.global [%k_addr+6144], [%src+6144], 16;
+    cp.async.cg.shared.global [%v_addr+7168], [%src+7168], 16;
+    cp.async.commit_group;
+    add.u32 %k_addr, %v_sh, %even;
+    add.u32 %v_addr, %v_sh, %odd;
+    cp.async.cg.shared.global [%k_addr+0], [%dst+0], 16;
+    cp.async.cg.shared.global [%v_addr+1024], [%dst+1024], 16;
+    cp.async.cg.shared.global [%k_addr+2048], [%dst+2048], 16;
+    cp.async.cg.shared.global [%v_addr+3072], [%dst+3072], 16;
+    cp.async.cg.shared.global [%k_addr+4096], [%dst+4096], 16;
+    cp.async.cg.shared.global [%v_addr+5120], [%dst+5120], 16;
+    cp.async.cg.shared.global [%k_addr+6144], [%dst+6144], 16;
+    cp.async.cg.shared.global [%v_addr+7168], [%dst+7168], 16;
+    cp.async.commit_group;
+    cp.async.wait_group 1;
+    bra FA_K_READY;
+FA_GENERIC_KV:
+    // Every valid KV segment is copied once per CTA, for both query warps.
+    mov.u32 %s, %thread;
+FA_LOAD_KV:
+    shr.u32 %r, %s, %segment_shift;
+    and.b32 %i, %s, %segment_mask;
+    add.u32 %j, %key, %r;
+    setp.lt.u32 %p, %j, %key_end;
+    selp.u32 %dim, 16, 0, %p;
+    mul.wide.u32 %kv_off, %j, %stride;
+    mul.wide.u32 %off, %i, 16;
+    add.u64 %off, %kv_off, %off;
+    add.u64 %src, %k, %off;
+    add.u64 %dst, %v, %off;
+    and.b32 %j, %r, 7;
+    xor.b32 %i, %i, %j;
+    shl.b32 %i, %i, 4;
+    mad.lo.u32 %i, %r, %stride, %i;
+    add.u32 %k_addr, %k_sh, %i;
+    cp.async.cg.shared.global [%k_addr], [%src], 16, %dim;
+    @%split_v bra FA_LOAD_V_HALF;
+    add.u32 %v_addr, %v_sh, %i;
+    cp.async.cg.shared.global [%v_addr], [%dst], 16, %dim;
+    bra FA_LOAD_KV_NEXT;
+FA_LOAD_V_HALF:
+    and.b32 %i, %s, 31;
+    shr.u32 %j, %i, 4;
+    setp.ne.u32 %p, %j, %v_part; @%p bra FA_LOAD_KV_NEXT;
+    and.b32 %i, %i, 15; and.b32 %j, %r, 7;
+    xor.b32 %i, %i, %j; shl.b32 %i, %i, 4;
+    mad.lo.u32 %i, %r, %v_stride, %i; add.u32 %v_addr, %v_sh, %i;
+    cp.async.cg.shared.global [%v_addr], [%dst], 16, %dim;
+FA_LOAD_KV_NEXT:
+    add.u32 %s, %s, 64;
+    setp.lt.u32 %p, %s, %size;
+    @%p bra FA_LOAD_KV;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+FA_K_READY:
+    bar.sync 0;
+
+    // QK: accumulate four 16x8 score fragments, then mask absolute positions.
+    mov.f32 %score0, 0f00000000; mov.f32 %score1, 0f00000000;
+    mov.f32 %score2, 0f00000000; mov.f32 %score3, 0f00000000;
+    mov.f32 %score4, 0f00000000; mov.f32 %score5, 0f00000000;
+    mov.f32 %score6, 0f00000000; mov.f32 %score7, 0f00000000;
+    mov.f32 %score8, 0f00000000; mov.f32 %score9, 0f00000000;
+    mov.f32 %score10, 0f00000000; mov.f32 %score11, 0f00000000;
+    mov.f32 %score12, 0f00000000; mov.f32 %score13, 0f00000000;
+    mov.f32 %score14, 0f00000000; mov.f32 %score15, 0f00000000;
+    @%split_v bra FA_WIDE_QK;
+    xor.b32 %k_addr, %k_frag, 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query0, %query1, %query2, %query3}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query0, %query1, %query2, %query3}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query0, %query1, %query2, %query3}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query0, %query1, %query2, %query3}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 32;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query4, %query5, %query6, %query7}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query4, %query5, %query6, %query7}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query4, %query5, %query6, %query7}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query4, %query5, %query6, %query7}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 64;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query8, %query9, %query10, %query11}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query8, %query9, %query10, %query11}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query8, %query9, %query10, %query11}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query8, %query9, %query10, %query11}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 96;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query12, %query13, %query14, %query15}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query12, %query13, %query14, %query15}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query12, %query13, %query14, %query15}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query12, %query13, %query14, %query15}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    @!%wide bra FA_SCORES;
+    xor.b32 %k_addr, %k_frag, 128;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query16, %query17, %query18, %query19}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query16, %query17, %query18, %query19}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query16, %query17, %query18, %query19}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query16, %query17, %query18, %query19}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 160;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query20, %query21, %query22, %query23}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query20, %query21, %query22, %query23}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query20, %query21, %query22, %query23}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query20, %query21, %query22, %query23}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 192;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query24, %query25, %query26, %query27}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query24, %query25, %query26, %query27}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query24, %query25, %query26, %query27}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query24, %query25, %query26, %query27}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    xor.b32 %k_addr, %k_frag, 224;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%query28, %query29, %query30, %query31}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%query28, %query29, %query30, %query31}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%query28, %query29, %query30, %query31}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%query28, %query29, %query30, %query31}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    bra FA_SCORES;
+FA_WIDE_QK:
+    mov.u32 %dim, 0;
+FA_QK:
+    shl.b32 %i, %dim, 4;
+    xor.b32 %q_addr, %q_frag, %i;
+    xor.b32 %k_addr, %k_frag, %i;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%q_addr];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score0, %score1, %score2, %score3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%score0, %score1, %score2, %score3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score4, %score5, %score6, %score7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%score4, %score5, %score6, %score7};
+    add.u32 %k_addr, %k_addr, %k_half;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%k_addr];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score8, %score9, %score10, %score11}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%score8, %score9, %score10, %score11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%score12, %score13, %score14, %score15}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%score12, %score13, %score14, %score15};
+    add.u32 %dim, %dim, 2;
+    setp.lt.u32 %p, %dim, %segments;
+    @%p bra FA_QK;
+FA_SCORES:
+    mul.f32 %score0, %score0, %scale;
+    mul.f32 %score1, %score1, %scale;
+    mul.f32 %score2, %score2, %scale;
+    mul.f32 %score3, %score3, %scale;
+    mul.f32 %score4, %score4, %scale;
+    mul.f32 %score5, %score5, %scale;
+    mul.f32 %score6, %score6, %scale;
+    mul.f32 %score7, %score7, %scale;
+    mul.f32 %score8, %score8, %scale;
+    mul.f32 %score9, %score9, %scale;
+    mul.f32 %score10, %score10, %scale;
+    mul.f32 %score11, %score11, %scale;
+    mul.f32 %score12, %score12, %scale;
+    mul.f32 %score13, %score13, %scale;
+    mul.f32 %score14, %score14, %scale;
+    mul.f32 %score15, %score15, %scale;
+    @!%capped bra FA_MASK;
+    tanh.approx.f32 %score0, %score0; mul.f32 %score0, %score0, %cap;
+    tanh.approx.f32 %score1, %score1; mul.f32 %score1, %score1, %cap;
+    tanh.approx.f32 %score2, %score2; mul.f32 %score2, %score2, %cap;
+    tanh.approx.f32 %score3, %score3; mul.f32 %score3, %score3, %cap;
+    tanh.approx.f32 %score4, %score4; mul.f32 %score4, %score4, %cap;
+    tanh.approx.f32 %score5, %score5; mul.f32 %score5, %score5, %cap;
+    tanh.approx.f32 %score6, %score6; mul.f32 %score6, %score6, %cap;
+    tanh.approx.f32 %score7, %score7; mul.f32 %score7, %score7, %cap;
+    tanh.approx.f32 %score8, %score8; mul.f32 %score8, %score8, %cap;
+    tanh.approx.f32 %score9, %score9; mul.f32 %score9, %score9, %cap;
+    tanh.approx.f32 %score10, %score10; mul.f32 %score10, %score10, %cap;
+    tanh.approx.f32 %score11, %score11; mul.f32 %score11, %score11, %cap;
+    tanh.approx.f32 %score12, %score12; mul.f32 %score12, %score12, %cap;
+    tanh.approx.f32 %score13, %score13; mul.f32 %score13, %score13, %cap;
+    tanh.approx.f32 %score14, %score14; mul.f32 %score14, %score14, %cap;
+    tanh.approx.f32 %score15, %score15; mul.f32 %score15, %score15, %cap;
+FA_MASK:
+    // A complete tile to the left of the causal diagonal needs no
+    // elementwise bounds checks unless the layer uses a sliding window.
+    add.u32 %i, %key, 32;
+    add.u32 %j, %start, %q_base;
+    setp.le.and.u32 %p, %i, %j, !%has_window;
+    @%p bra FA_MAX;
+    add.u32 %key_col, %key, %lane_col;
+    add.u32 %r, %key_col, 1;
+    setp.lt.u32 %p, %key_col, %lo0; setp.ge.or.u32 %p, %key_col, %hi0, %p;
+    @%p mov.f32 %score0, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo0; setp.ge.or.u32 %p, %r, %hi0, %p;
+    @%p mov.f32 %score1, 0fFF800000;
+    setp.lt.u32 %p, %key_col, %lo1; setp.ge.or.u32 %p, %key_col, %hi1, %p;
+    @%p mov.f32 %score2, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo1; setp.ge.or.u32 %p, %r, %hi1, %p;
+    @%p mov.f32 %score3, 0fFF800000;
+    add.u32 %key_col, %key_col, 8;
+    add.u32 %r, %key_col, 1;
+    setp.lt.u32 %p, %key_col, %lo0; setp.ge.or.u32 %p, %key_col, %hi0, %p;
+    @%p mov.f32 %score4, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo0; setp.ge.or.u32 %p, %r, %hi0, %p;
+    @%p mov.f32 %score5, 0fFF800000;
+    setp.lt.u32 %p, %key_col, %lo1; setp.ge.or.u32 %p, %key_col, %hi1, %p;
+    @%p mov.f32 %score6, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo1; setp.ge.or.u32 %p, %r, %hi1, %p;
+    @%p mov.f32 %score7, 0fFF800000;
+    add.u32 %key_col, %key_col, 8;
+    add.u32 %r, %key_col, 1;
+    setp.lt.u32 %p, %key_col, %lo0; setp.ge.or.u32 %p, %key_col, %hi0, %p;
+    @%p mov.f32 %score8, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo0; setp.ge.or.u32 %p, %r, %hi0, %p;
+    @%p mov.f32 %score9, 0fFF800000;
+    setp.lt.u32 %p, %key_col, %lo1; setp.ge.or.u32 %p, %key_col, %hi1, %p;
+    @%p mov.f32 %score10, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo1; setp.ge.or.u32 %p, %r, %hi1, %p;
+    @%p mov.f32 %score11, 0fFF800000;
+    add.u32 %key_col, %key_col, 8;
+    add.u32 %r, %key_col, 1;
+    setp.lt.u32 %p, %key_col, %lo0; setp.ge.or.u32 %p, %key_col, %hi0, %p;
+    @%p mov.f32 %score12, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo0; setp.ge.or.u32 %p, %r, %hi0, %p;
+    @%p mov.f32 %score13, 0fFF800000;
+    setp.lt.u32 %p, %key_col, %lo1; setp.ge.or.u32 %p, %key_col, %hi1, %p;
+    @%p mov.f32 %score14, 0fFF800000;
+    setp.lt.u32 %p, %r, %lo1; setp.ge.or.u32 %p, %r, %hi1, %p;
+    @%p mov.f32 %score15, 0fFF800000;
+
+FA_MAX:
+    mov.f32 %max0, %m0; mov.f32 %max1, %m1;
+    max.f32 %max0, %max0, %score0; max.f32 %max0, %max0, %score1;
+    max.f32 %max1, %max1, %score2; max.f32 %max1, %max1, %score3;
+    max.f32 %max0, %max0, %score4; max.f32 %max0, %max0, %score5;
+    max.f32 %max1, %max1, %score6; max.f32 %max1, %max1, %score7;
+    max.f32 %max0, %max0, %score8; max.f32 %max0, %max0, %score9;
+    max.f32 %max1, %max1, %score10; max.f32 %max1, %max1, %score11;
+    max.f32 %max0, %max0, %score12; max.f32 %max0, %max0, %score13;
+    max.f32 %max1, %max1, %score14; max.f32 %max1, %max1, %score15;
+
+    // The row maxima and sums only span four lanes in the MMA layout.
+    shfl.sync.bfly.b32 %f0, %max0, 2, 0x1f, 0xffffffff; max.f32 %max0, %max0, %f0;
+    shfl.sync.bfly.b32 %f0, %max0, 1, 0x1f, 0xffffffff; max.f32 %max0, %max0, %f0;
+    sub.f32 %alpha0, %m0, %max0; ex2.approx.ftz.f32 %alpha0, %alpha0;
+    mov.f32 %m0, %max0; mov.f32 %f2, 0f00000000;
+    shfl.sync.bfly.b32 %f0, %max1, 2, 0x1f, 0xffffffff; max.f32 %max1, %max1, %f0;
+    shfl.sync.bfly.b32 %f0, %max1, 1, 0x1f, 0xffffffff; max.f32 %max1, %max1, %f0;
+    sub.f32 %alpha1, %m1, %max1; ex2.approx.ftz.f32 %alpha1, %alpha1;
+    mov.f32 %m1, %max1; mov.f32 %f3, 0f00000000;
+    sub.f32 %score0, %score0, %m0; ex2.approx.ftz.f32 %score0, %score0;
+    sub.f32 %score1, %score1, %m0; ex2.approx.ftz.f32 %score1, %score1;
+    add.f32 %f2, %f2, %score0; add.f32 %f2, %f2, %score1;
+    cvt.rn.f16x2.f32 %pfrag0, %score1, %score0;
+    sub.f32 %score2, %score2, %m1; ex2.approx.ftz.f32 %score2, %score2;
+    sub.f32 %score3, %score3, %m1; ex2.approx.ftz.f32 %score3, %score3;
+    add.f32 %f3, %f3, %score2; add.f32 %f3, %f3, %score3;
+    cvt.rn.f16x2.f32 %pfrag1, %score3, %score2;
+    sub.f32 %score4, %score4, %m0; ex2.approx.ftz.f32 %score4, %score4;
+    sub.f32 %score5, %score5, %m0; ex2.approx.ftz.f32 %score5, %score5;
+    add.f32 %f2, %f2, %score4; add.f32 %f2, %f2, %score5;
+    cvt.rn.f16x2.f32 %pfrag2, %score5, %score4;
+    sub.f32 %score6, %score6, %m1; ex2.approx.ftz.f32 %score6, %score6;
+    sub.f32 %score7, %score7, %m1; ex2.approx.ftz.f32 %score7, %score7;
+    add.f32 %f3, %f3, %score6; add.f32 %f3, %f3, %score7;
+    cvt.rn.f16x2.f32 %pfrag3, %score7, %score6;
+    sub.f32 %score8, %score8, %m0; ex2.approx.ftz.f32 %score8, %score8;
+    sub.f32 %score9, %score9, %m0; ex2.approx.ftz.f32 %score9, %score9;
+    add.f32 %f2, %f2, %score8; add.f32 %f2, %f2, %score9;
+    cvt.rn.f16x2.f32 %pfrag4, %score9, %score8;
+    sub.f32 %score10, %score10, %m1; ex2.approx.ftz.f32 %score10, %score10;
+    sub.f32 %score11, %score11, %m1; ex2.approx.ftz.f32 %score11, %score11;
+    add.f32 %f3, %f3, %score10; add.f32 %f3, %f3, %score11;
+    cvt.rn.f16x2.f32 %pfrag5, %score11, %score10;
+    sub.f32 %score12, %score12, %m0; ex2.approx.ftz.f32 %score12, %score12;
+    sub.f32 %score13, %score13, %m0; ex2.approx.ftz.f32 %score13, %score13;
+    add.f32 %f2, %f2, %score12; add.f32 %f2, %f2, %score13;
+    cvt.rn.f16x2.f32 %pfrag6, %score13, %score12;
+    sub.f32 %score14, %score14, %m1; ex2.approx.ftz.f32 %score14, %score14;
+    sub.f32 %score15, %score15, %m1; ex2.approx.ftz.f32 %score15, %score15;
+    add.f32 %f3, %f3, %score14; add.f32 %f3, %f3, %score15;
+    cvt.rn.f16x2.f32 %pfrag7, %score15, %score14;
+    shfl.sync.bfly.b32 %f0, %f2, 2, 0x1f, 0xffffffff; add.f32 %f2, %f2, %f0;
+    shfl.sync.bfly.b32 %f0, %f2, 1, 0x1f, 0xffffffff; add.f32 %f2, %f2, %f0;
+    fma.rn.f32 %l0, %l0, %alpha0, %f2;
+    shfl.sync.bfly.b32 %f0, %f3, 2, 0x1f, 0xffffffff; add.f32 %f3, %f3, %f0;
+    shfl.sync.bfly.b32 %f0, %f3, 1, 0x1f, 0xffffffff; add.f32 %f3, %f3, %f0;
+    fma.rn.f32 %l1, %l1, %alpha1, %f3;
+
+    @!%full128 bra FA_V_READY;
+    cp.async.wait_group 0;
+    bar.sync 0;
+FA_V_READY:
+    // PV: V is token-major, so transposed ldmatrix supplies K-major
+    // columns to MMA. Accumulators remain in registers across key tiles.
+    mad.lo.u32 %v_addr, %lane, %v_stride, %v_sh;
+    and.b32 %s, %lane, 7;
+    shl.b32 %s, %s, 4;
+    xor.b32 %i, %s, 0; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc0, %acc0, %alpha0; mul.f32 %acc1, %acc1, %alpha0;
+    mul.f32 %acc2, %acc2, %alpha1; mul.f32 %acc3, %acc3, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc0, %acc1, %acc2, %acc3}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc0, %acc1, %acc2, %acc3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc0, %acc1, %acc2, %acc3}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc0, %acc1, %acc2, %acc3};
+    xor.b32 %i, %s, 16; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc4, %acc4, %alpha0; mul.f32 %acc5, %acc5, %alpha0;
+    mul.f32 %acc6, %acc6, %alpha1; mul.f32 %acc7, %acc7, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc4, %acc5, %acc6, %acc7}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc4, %acc5, %acc6, %acc7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc4, %acc5, %acc6, %acc7}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc4, %acc5, %acc6, %acc7};
+    xor.b32 %i, %s, 32; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc8, %acc8, %alpha0; mul.f32 %acc9, %acc9, %alpha0;
+    mul.f32 %acc10, %acc10, %alpha1; mul.f32 %acc11, %acc11, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc8, %acc9, %acc10, %acc11}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc8, %acc9, %acc10, %acc11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc8, %acc9, %acc10, %acc11}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc8, %acc9, %acc10, %acc11};
+    xor.b32 %i, %s, 48; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc12, %acc12, %alpha0; mul.f32 %acc13, %acc13, %alpha0;
+    mul.f32 %acc14, %acc14, %alpha1; mul.f32 %acc15, %acc15, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc12, %acc13, %acc14, %acc15}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc12, %acc13, %acc14, %acc15};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc12, %acc13, %acc14, %acc15}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc12, %acc13, %acc14, %acc15};
+    xor.b32 %i, %s, 64; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc16, %acc16, %alpha0; mul.f32 %acc17, %acc17, %alpha0;
+    mul.f32 %acc18, %acc18, %alpha1; mul.f32 %acc19, %acc19, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc16, %acc17, %acc18, %acc19}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc16, %acc17, %acc18, %acc19};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc16, %acc17, %acc18, %acc19}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc16, %acc17, %acc18, %acc19};
+    xor.b32 %i, %s, 80; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc20, %acc20, %alpha0; mul.f32 %acc21, %acc21, %alpha0;
+    mul.f32 %acc22, %acc22, %alpha1; mul.f32 %acc23, %acc23, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc20, %acc21, %acc22, %acc23}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc20, %acc21, %acc22, %acc23};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc20, %acc21, %acc22, %acc23}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc20, %acc21, %acc22, %acc23};
+    xor.b32 %i, %s, 96; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc24, %acc24, %alpha0; mul.f32 %acc25, %acc25, %alpha0;
+    mul.f32 %acc26, %acc26, %alpha1; mul.f32 %acc27, %acc27, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc24, %acc25, %acc26, %acc27}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc24, %acc25, %acc26, %acc27};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc24, %acc25, %acc26, %acc27}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc24, %acc25, %acc26, %acc27};
+    xor.b32 %i, %s, 112; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc28, %acc28, %alpha0; mul.f32 %acc29, %acc29, %alpha0;
+    mul.f32 %acc30, %acc30, %alpha1; mul.f32 %acc31, %acc31, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc28, %acc29, %acc30, %acc31}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc28, %acc29, %acc30, %acc31};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc28, %acc29, %acc30, %acc31}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc28, %acc29, %acc30, %acc31};
+    @!%wide bra FA_NEXT_TILE;
+    xor.b32 %i, %s, 128; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc32, %acc32, %alpha0; mul.f32 %acc33, %acc33, %alpha0;
+    mul.f32 %acc34, %acc34, %alpha1; mul.f32 %acc35, %acc35, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc32, %acc33, %acc34, %acc35}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc32, %acc33, %acc34, %acc35};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc32, %acc33, %acc34, %acc35}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc32, %acc33, %acc34, %acc35};
+    xor.b32 %i, %s, 144; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc36, %acc36, %alpha0; mul.f32 %acc37, %acc37, %alpha0;
+    mul.f32 %acc38, %acc38, %alpha1; mul.f32 %acc39, %acc39, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc36, %acc37, %acc38, %acc39}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc36, %acc37, %acc38, %acc39};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc36, %acc37, %acc38, %acc39}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc36, %acc37, %acc38, %acc39};
+    xor.b32 %i, %s, 160; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc40, %acc40, %alpha0; mul.f32 %acc41, %acc41, %alpha0;
+    mul.f32 %acc42, %acc42, %alpha1; mul.f32 %acc43, %acc43, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc40, %acc41, %acc42, %acc43}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc40, %acc41, %acc42, %acc43};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc40, %acc41, %acc42, %acc43}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc40, %acc41, %acc42, %acc43};
+    xor.b32 %i, %s, 176; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc44, %acc44, %alpha0; mul.f32 %acc45, %acc45, %alpha0;
+    mul.f32 %acc46, %acc46, %alpha1; mul.f32 %acc47, %acc47, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc44, %acc45, %acc46, %acc47}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc44, %acc45, %acc46, %acc47};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc44, %acc45, %acc46, %acc47}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc44, %acc45, %acc46, %acc47};
+    xor.b32 %i, %s, 192; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc48, %acc48, %alpha0; mul.f32 %acc49, %acc49, %alpha0;
+    mul.f32 %acc50, %acc50, %alpha1; mul.f32 %acc51, %acc51, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc48, %acc49, %acc50, %acc51}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc48, %acc49, %acc50, %acc51};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc48, %acc49, %acc50, %acc51}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc48, %acc49, %acc50, %acc51};
+    xor.b32 %i, %s, 208; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc52, %acc52, %alpha0; mul.f32 %acc53, %acc53, %alpha0;
+    mul.f32 %acc54, %acc54, %alpha1; mul.f32 %acc55, %acc55, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc52, %acc53, %acc54, %acc55}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc52, %acc53, %acc54, %acc55};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc52, %acc53, %acc54, %acc55}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc52, %acc53, %acc54, %acc55};
+    xor.b32 %i, %s, 224; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc56, %acc56, %alpha0; mul.f32 %acc57, %acc57, %alpha0;
+    mul.f32 %acc58, %acc58, %alpha1; mul.f32 %acc59, %acc59, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc56, %acc57, %acc58, %acc59}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc56, %acc57, %acc58, %acc59};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc56, %acc57, %acc58, %acc59}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc56, %acc57, %acc58, %acc59};
+    xor.b32 %i, %s, 240; add.u32 %i, %i, %v_addr;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%i];
+    mul.f32 %acc60, %acc60, %alpha0; mul.f32 %acc61, %acc61, %alpha0;
+    mul.f32 %acc62, %acc62, %alpha1; mul.f32 %acc63, %acc63, %alpha1;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc60, %acc61, %acc62, %acc63}, {%pfrag0, %pfrag1, %pfrag2, %pfrag3}, {%b0, %b1}, {%acc60, %acc61, %acc62, %acc63};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
+        {%acc60, %acc61, %acc62, %acc63}, {%pfrag4, %pfrag5, %pfrag6, %pfrag7}, {%b2, %b3}, {%acc60, %acc61, %acc62, %acc63};
+FA_NEXT_TILE:
+    bar.sync 0;
+    add.u32 %key, %key, 32;
+    setp.lt.u32 %p, %key, %key_end;
+    @%p bra FA_KEY_TILE;
+
+    rcp.approx.ftz.f32 %l0, %l0; rcp.approx.ftz.f32 %l1, %l1;
+    mad.lo.u32 %i, %q0, %nh, %lane_col;
+    mul.wide.u32 %off, %i, 4; add.u64 %q_out0, %out, %off;
+    mad.lo.u32 %i, %q1, %nh, %lane_col;
+    mul.wide.u32 %off, %i, 4; add.u64 %q_out1, %out, %off;
+    setp.le.u32 %p, %hi0, %seq;
+    setp.le.u32 %tail, %hi1, %seq;
+    mul.f32 %f0, %acc0, %l0; mul.f32 %f1, %acc1, %l0;
+    @%p st.global.v2.f32 [%q_out0+0], {%f0, %f1};
+    mul.f32 %f2, %acc2, %l1; mul.f32 %f3, %acc3, %l1;
+    @%tail st.global.v2.f32 [%q_out1+0], {%f2, %f3};
+    mul.f32 %f0, %acc4, %l0; mul.f32 %f1, %acc5, %l0;
+    @%p st.global.v2.f32 [%q_out0+32], {%f0, %f1};
+    mul.f32 %f2, %acc6, %l1; mul.f32 %f3, %acc7, %l1;
+    @%tail st.global.v2.f32 [%q_out1+32], {%f2, %f3};
+    mul.f32 %f0, %acc8, %l0; mul.f32 %f1, %acc9, %l0;
+    @%p st.global.v2.f32 [%q_out0+64], {%f0, %f1};
+    mul.f32 %f2, %acc10, %l1; mul.f32 %f3, %acc11, %l1;
+    @%tail st.global.v2.f32 [%q_out1+64], {%f2, %f3};
+    mul.f32 %f0, %acc12, %l0; mul.f32 %f1, %acc13, %l0;
+    @%p st.global.v2.f32 [%q_out0+96], {%f0, %f1};
+    mul.f32 %f2, %acc14, %l1; mul.f32 %f3, %acc15, %l1;
+    @%tail st.global.v2.f32 [%q_out1+96], {%f2, %f3};
+    mul.f32 %f0, %acc16, %l0; mul.f32 %f1, %acc17, %l0;
+    @%p st.global.v2.f32 [%q_out0+128], {%f0, %f1};
+    mul.f32 %f2, %acc18, %l1; mul.f32 %f3, %acc19, %l1;
+    @%tail st.global.v2.f32 [%q_out1+128], {%f2, %f3};
+    mul.f32 %f0, %acc20, %l0; mul.f32 %f1, %acc21, %l0;
+    @%p st.global.v2.f32 [%q_out0+160], {%f0, %f1};
+    mul.f32 %f2, %acc22, %l1; mul.f32 %f3, %acc23, %l1;
+    @%tail st.global.v2.f32 [%q_out1+160], {%f2, %f3};
+    mul.f32 %f0, %acc24, %l0; mul.f32 %f1, %acc25, %l0;
+    @%p st.global.v2.f32 [%q_out0+192], {%f0, %f1};
+    mul.f32 %f2, %acc26, %l1; mul.f32 %f3, %acc27, %l1;
+    @%tail st.global.v2.f32 [%q_out1+192], {%f2, %f3};
+    mul.f32 %f0, %acc28, %l0; mul.f32 %f1, %acc29, %l0;
+    @%p st.global.v2.f32 [%q_out0+224], {%f0, %f1};
+    mul.f32 %f2, %acc30, %l1; mul.f32 %f3, %acc31, %l1;
+    @%tail st.global.v2.f32 [%q_out1+224], {%f2, %f3};
+    @!%wide bra FA_DONE;
+    mul.f32 %f0, %acc32, %l0; mul.f32 %f1, %acc33, %l0;
+    @%p st.global.v2.f32 [%q_out0+256], {%f0, %f1};
+    mul.f32 %f2, %acc34, %l1; mul.f32 %f3, %acc35, %l1;
+    @%tail st.global.v2.f32 [%q_out1+256], {%f2, %f3};
+    mul.f32 %f0, %acc36, %l0; mul.f32 %f1, %acc37, %l0;
+    @%p st.global.v2.f32 [%q_out0+288], {%f0, %f1};
+    mul.f32 %f2, %acc38, %l1; mul.f32 %f3, %acc39, %l1;
+    @%tail st.global.v2.f32 [%q_out1+288], {%f2, %f3};
+    mul.f32 %f0, %acc40, %l0; mul.f32 %f1, %acc41, %l0;
+    @%p st.global.v2.f32 [%q_out0+320], {%f0, %f1};
+    mul.f32 %f2, %acc42, %l1; mul.f32 %f3, %acc43, %l1;
+    @%tail st.global.v2.f32 [%q_out1+320], {%f2, %f3};
+    mul.f32 %f0, %acc44, %l0; mul.f32 %f1, %acc45, %l0;
+    @%p st.global.v2.f32 [%q_out0+352], {%f0, %f1};
+    mul.f32 %f2, %acc46, %l1; mul.f32 %f3, %acc47, %l1;
+    @%tail st.global.v2.f32 [%q_out1+352], {%f2, %f3};
+    mul.f32 %f0, %acc48, %l0; mul.f32 %f1, %acc49, %l0;
+    @%p st.global.v2.f32 [%q_out0+384], {%f0, %f1};
+    mul.f32 %f2, %acc50, %l1; mul.f32 %f3, %acc51, %l1;
+    @%tail st.global.v2.f32 [%q_out1+384], {%f2, %f3};
+    mul.f32 %f0, %acc52, %l0; mul.f32 %f1, %acc53, %l0;
+    @%p st.global.v2.f32 [%q_out0+416], {%f0, %f1};
+    mul.f32 %f2, %acc54, %l1; mul.f32 %f3, %acc55, %l1;
+    @%tail st.global.v2.f32 [%q_out1+416], {%f2, %f3};
+    mul.f32 %f0, %acc56, %l0; mul.f32 %f1, %acc57, %l0;
+    @%p st.global.v2.f32 [%q_out0+448], {%f0, %f1};
+    mul.f32 %f2, %acc58, %l1; mul.f32 %f3, %acc59, %l1;
+    @%tail st.global.v2.f32 [%q_out1+448], {%f2, %f3};
+    mul.f32 %f0, %acc60, %l0; mul.f32 %f1, %acc61, %l0;
+    @%p st.global.v2.f32 [%q_out0+480], {%f0, %f1};
+    mul.f32 %f2, %acc62, %l1; mul.f32 %f3, %acc63, %l1;
+    @%tail st.global.v2.f32 [%q_out1+480], {%f2, %f3};
+FA_DONE:
     ret;
 }

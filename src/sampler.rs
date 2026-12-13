@@ -69,6 +69,13 @@ impl Sampler {
     pub fn is_greedy(&self) -> bool {
         self.params.temperature <= 0.0
     }
+    /// Greedy without local typicality or Mirostat, i.e. `sample` reduces to
+    /// penalities plus argmax and can run as a device-side id reduction.
+    pub fn plain_greedy(&self) -> bool {
+        self.is_greedy()
+            && !(self.config.mirostat == Mirostat::Disabled
+                && (0.0..1.0).contains(&self.config.typical_p))
+    }
 
     pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
         let n = logits.len();

@@ -5,7 +5,7 @@ use crate::quant::*;
 use crate::thread_pool::ThreadPool;
 use crate::types::{DType, Result, TensorView, VortexError};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -37,18 +37,18 @@ pub struct MatmulOut<'a> {
     pub bias: Option<&'a [f32]>,
 }
 
-/// Lazy per-tensor cache of lossless repacked Q4_K/Q6_K weights. Tensors are
-/// keyed by (data pointer, byte length); each entry also keeps a clone of the
-/// source view so the backing allocation outlives the cache entry and the
-/// key can never be recycled by an unrelated tensor at the same address.
+// A view may reinterpret the same storage with different dimensions. Keep
+// the backing alive and include the entire matrix layout in the cache key.
+type RepackKey = (usize, usize, DType, usize, usize);
+
 struct RepackCache {
     enabled: bool,
-    map: Mutex<HashMap<(usize, usize), CachedRepack>>,
+    full: bool,
+    remaining: usize,
+    map: HashMap<RepackKey, CachedRepack>,
 }
 
 struct CachedRepack {
-    /// Keeps the source backing alive so the pointer key stays unique; never
-    /// read directly.
     _source: TensorView,
     weights: Arc<RepackedWeights>,
 }
@@ -56,14 +56,22 @@ struct CachedRepack {
 impl RepackCache {
     fn new() -> Self {
         Self {
-            enabled: std::env::var_os("VORTEX_CPU_NO_REPACK").is_none()
-                && crate::quant::avx2_runtime_present(),
-            map: Mutex::new(HashMap::new()),
+            enabled: std::env::var_os("VORTEX_CPU_NO_REPACK").is_none_or(|v| v != "1")
+                && avx2_runtime_present(),
+            full: false,
+            remaining: 0,
+            map: HashMap::new(),
         }
     }
 
-    fn key(w: &TensorView) -> (usize, usize) {
-        (w.data().as_ptr() as usize, w.n_bytes())
+    fn key(w: &TensorView) -> RepackKey {
+        (
+            w.data().as_ptr() as usize,
+            w.n_bytes(),
+            w.dtype(),
+            w.rows(),
+            w.cols(),
+        )
     }
 
     fn lookup(&self, w: &TensorView) -> Option<Arc<RepackedWeights>> {
@@ -71,40 +79,42 @@ impl RepackCache {
             return None;
         }
         self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&Self::key(w))
             .map(|entry| Arc::clone(&entry.weights))
     }
-
-    fn insert(&self, w: &TensorView, repacked: Arc<RepackedWeights>) {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                Self::key(w),
-                CachedRepack {
-                    _source: w.clone(),
-                    weights: repacked,
-                },
-            );
-    }
 }
 
-/// Refuse repacking when the expanded copy would eat into the last RAM
-/// headroom; without a readable MemAvailable (non-Linux) there is no guard.
-fn repack_memory_ok(needed_bytes: usize) -> bool {
-    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
-        return true;
-    };
-    let available_kb = info.lines().find_map(|line| {
-        let rest = line.strip_prefix("MemAvailable:")?;
-        rest.trim_end_matches(" kB").trim().parse::<u64>().ok()
-    });
-    match available_kb {
-        Some(kb) => kb * 1024 > needed_bytes as u64 + (512 << 20),
-        None => true,
+// MemAvailable includes reclaimable mmap pages. A cgroup may have much
+// less headroom than the host, including limits on parent slices.
+fn repack_headroom() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = info.lines().find_map(|line| {
+        line.strip_prefix("MemAvailable:")?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    })?;
+    let mut free = kb.checked_mul(1024)?;
+    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup") {
+        if let Some(group) = groups.lines().find_map(|s| s.strip_prefix("0::/")) {
+            let root = std::path::Path::new("/sys/fs/cgroup");
+            let path = root.join(group);
+            for dir in path.ancestors().take_while(|dir| dir.starts_with(root)) {
+                let read = |key| {
+                    std::fs::read_to_string(dir.join(key))
+                        .ok()?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                };
+                if let Some(limit) = read("memory.max") {
+                    free = free.min(limit.saturating_sub(read("memory.current")?));
+                }
+            }
+        }
     }
+    Some(free.saturating_sub((free / 4).max(512 << 20)))
 }
 
 /// CPU SIMD backend with persistent activation-quantization scratch.
@@ -213,22 +223,45 @@ impl CpuBackend {
         }
         let rows = w.rows();
         let cols = w.cols();
-        if rows == 0 || !cols.is_multiple_of(256) {
+        if self.repacked.full || rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
             return None;
         }
-        let nb = cols / 256;
-        let unit = match w.dtype() {
-            DType::Q4_K => size_of::<RepackedQ4Block>(),
-            _ => size_of::<RepackedQ6Block>(),
+        let needed = rows
+            .div_ceil(REPACK_TILE_ROWS)
+            .checked_mul(cols / 256)?
+            .checked_mul(size_of::<RepackedTile>())?;
+        // Once memory is tight, retain existing hits but avoid retrying
+        // allocation and probing the OS on every subsequent token.
+        // Recheck headroom at least every 128 MiB, without scanning
+        // procfs and all parent cgroups once per small projection.
+        if needed > self.repacked.remaining {
+            let free = repack_headroom().unwrap_or(0);
+            if free < needed as u64 {
+                self.repacked.full = true;
+                return None;
+            }
+            self.repacked.remaining = (free.min(128 << 20) as usize).max(needed);
+        }
+        if self.repacked.map.try_reserve(1).is_err() {
+            self.repacked.full = true;
+            return None;
+        }
+        let Some(weights) =
+            try_repack_weights(w.dtype(), w.data(), rows, cols, w.row_bytes(), &self.pool)
+        else {
+            self.repacked.full = true;
+            return None;
         };
-        let needed = rows.div_ceil(REPACK_TILE_ROWS) * nb * REPACK_TILE_ROWS * unit;
-        if !repack_memory_ok(needed) {
-            return None;
-        }
-        let repacked = repack_weights(w.dtype(), w.data(), rows, cols, w.row_bytes(), &self.pool);
-        let arc = Arc::new(repacked);
-        self.repacked.insert(w, arc.clone());
-        Some(arc)
+        self.repacked.remaining -= needed;
+        let weights = Arc::new(weights);
+        self.repacked.map.insert(
+            RepackCache::key(w),
+            CachedRepack {
+                _source: w.clone(),
+                weights: Arc::clone(&weights),
+            },
+        );
+        Some(weights)
     }
 
     /// Tile-parallel repacked decode GEMV: one worker owns whole 4-row tiles
@@ -530,6 +563,19 @@ impl CpuBackend {
         true
     }
 
+    /// MoE projections share a single quantized input across selected experts.
+    pub(crate) fn matmul_expert_k(
+        &mut self,
+        out: &mut [f32],
+        w: &TensorView,
+        act: &[BlockQ8_K],
+    ) -> Result<()> {
+        Self::check_shape(out.len(), act.len() * 256, w, None)?;
+        self.repacked_ensure(w);
+        self.matmul_vec_k(out, w, act, None);
+        Ok(())
+    }
+
     fn matmul_vec_k(
         &self,
         out: &mut [f32],
@@ -653,7 +699,12 @@ impl CpuBackend {
                 },
             );
             let _profile = crate::cpu_profile::Timer::new("Quantize + pack input");
-            self.batch_q8_panel.resize(tiles * nb, Q8PanelBlock::zero());
+            // Only the Q4 kernel consumes the transposed panel. Q5/Q6
+            // read token-major activations directly.
+            let pack_panel = uniform_dtype == Some(DType::Q4_K);
+            if pack_panel {
+                self.batch_q8_panel.resize(tiles * nb, Q8PanelBlock::zero());
+            }
             let quant_addr = self.batch_xq8k.as_mut_ptr() as usize;
             let panel_addr = self.batch_q8_panel.as_mut_ptr() as usize;
             self.pool.parallel_for(tiles, |first, end| {
@@ -665,12 +716,14 @@ impl CpuBackend {
                         (quant_addr as *mut BlockQ8_K).add(t0 * nb),
                         (t1 - t0) * nb,
                     );
-                    let panels = std::slice::from_raw_parts_mut(
-                        (panel_addr as *mut Q8PanelBlock).add(first * nb),
-                        (end - first) * nb,
-                    );
                     quantize_act_q8_k_into(&xmat[t0 * cols..t1 * cols], blocks);
-                    pack_q8_panels(blocks, t1 - t0, nb, panels);
+                    if pack_panel {
+                        let panels = std::slice::from_raw_parts_mut(
+                            (panel_addr as *mut Q8PanelBlock).add(first * nb),
+                            (end - first) * nb,
+                        );
+                        pack_q8_panels(blocks, t1 - t0, nb, panels);
+                    }
                 }
             });
         }
@@ -763,7 +816,7 @@ impl CpuBackend {
                                     let xg = &self.batch_xq8k[g * 8 * nb..(g + 1) * 8 * nb];
                                     for (r, row_out) in result[..nrows].iter_mut().enumerate() {
                                         let mut vals = [0.0f32; 8];
-                                        gemm_q6_k_repacked_row8_avx2(
+                                        gemm_repacked_row8_avx2::<true>(
                                             blocks,
                                             row + r,
                                             xg,
@@ -1747,12 +1800,41 @@ mod tests {
     }
 
     #[test]
+    fn repacked_cache_distinguishes_views_and_keeps_hits_when_full() {
+        let mut cpu = CpuBackend::new(2);
+        cpu.repacked.enabled = true;
+        cpu.repacked.remaining = 1 << 20;
+        let w = tensor(DType::Q4_K, 4, 512, 717);
+        let a = cpu.repacked_ensure(&w).unwrap();
+        let mut reshaped = w.clone();
+        reshaped.meta.dims = vec![256, 8];
+        assert!(cpu.repacked.lookup(&reshaped).is_none());
+        let b = cpu.repacked_ensure(&reshaped).unwrap();
+        assert_eq!((a.rows, a.nb()), (4, 2));
+        assert_eq!((b.rows, b.nb()), (8, 1));
+        cpu.repacked.full = true;
+        assert!(Arc::ptr_eq(&a, &cpu.repacked_ensure(&w).unwrap()));
+        let uncached = tensor(DType::Q6_K, 4, 512, 718);
+        assert!(cpu.repacked_ensure(&uncached).is_none());
+        let x = vec![0.5; 512];
+        let mut out = [0.0; 4];
+        cpu.matmul_vec(&mut out, &uncached, &x, None).unwrap();
+        let xq = quantize_act_q8_k(&x);
+        for (row, &value) in uncached.data().chunks_exact(uncached.row_bytes()).zip(&out) {
+            assert_eq!(value, vec_dot_q6_k_q8_k(row, &xq, 2));
+        }
+    }
+
+    #[test]
     fn repacked_matmul_paths_match_raw_backends_bit_exactly() {
-        let (rows, cols) = (7, 512);
+        let (rows, cols) = (29, 512);
         let bias: Vec<f32> = (0..rows).map(|r| 0.25 - r as f32 * 0.1).collect();
         let mut rng = Lcg(4242);
         let x: Vec<f32> = (0..cols).map(|_| rng.f32()).collect();
-        let tensors = [tensor(DType::Q4_K, rows, cols, 9001), tensor(DType::Q6_K, rows, cols, 9002)];
+        let tensors = [
+            tensor(DType::Q4_K, rows, cols, 9001),
+            tensor(DType::Q6_K, rows, cols, 9002),
+        ];
 
         let mut fast = CpuBackend::new(2);
         let mut raw = CpuBackend::new(2);
@@ -1771,11 +1853,23 @@ mod tests {
         {
             let mut a = [vec![f32::NAN; rows], vec![f32::NAN; rows]];
             let mut b = [vec![f32::NAN; rows], vec![f32::NAN; rows]];
-            let mut fast_specs: Vec<_> = tensors.iter().zip(&mut a)
-                .map(|(w, out)| MatmulOut { w, out, bias: Some(&bias) })
+            let mut fast_specs: Vec<_> = tensors
+                .iter()
+                .zip(&mut a)
+                .map(|(w, out)| MatmulOut {
+                    w,
+                    out,
+                    bias: Some(&bias),
+                })
                 .collect();
-            let mut raw_specs: Vec<_> = tensors.iter().zip(&mut b)
-                .map(|(w, out)| MatmulOut { w, out, bias: Some(&bias) })
+            let mut raw_specs: Vec<_> = tensors
+                .iter()
+                .zip(&mut b)
+                .map(|(w, out)| MatmulOut {
+                    w,
+                    out,
+                    bias: Some(&bias),
+                })
                 .collect();
             fast.matmul_vec_multi(&x, &mut fast_specs).unwrap();
             raw.matmul_vec_multi(&x, &mut raw_specs).unwrap();
@@ -1784,19 +1878,23 @@ mod tests {
 
         // Prefill: int8 panel (batch 32), float panel (batch 16), and the
         // legacy 8-token-group path (batch 3).
-        for batch in [32usize, 16, 3] {
+        for batch in [64usize, 33, 32, 16, 3] {
             let xmat: Vec<f32> = (0..batch * cols).map(|_| rng.f32()).collect();
             for w in &tensors {
                 let mut a = vec![f32::NAN; batch * rows];
                 let mut b = vec![f32::NAN; batch * rows];
-                fast.matmul_batch(&mut a, w, &xmat, batch, Some(&bias)).unwrap();
-                raw.matmul_batch(&mut b, w, &xmat, batch, Some(&bias)).unwrap();
+                fast.matmul_batch(&mut a, w, &xmat, batch, Some(&bias))
+                    .unwrap();
+                raw.matmul_batch(&mut b, w, &xmat, batch, Some(&bias))
+                    .unwrap();
                 assert_eq!(a, b, "{:?} prefill batch {batch}", w.dtype());
             }
         }
 
-        // The opt-out env var keeps every entry raw when read at startup.
-        assert!(fast.repacked.lookup(&tensors[0]).is_some());
+        // Unsupported CPUs and memory-constrained hosts stay on the raw path.
+        if fast.repacked.enabled && !fast.repacked.full {
+            assert!(fast.repacked.lookup(&tensors[0]).is_some());
+        }
         assert!(raw.repacked.lookup(&tensors[0]).is_none());
     }
 }

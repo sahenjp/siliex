@@ -2824,154 +2824,126 @@ pub(crate) unsafe fn gemm_q4_k_packed_avx2(
 }
 
 // ----------------------------------------------------------------------------
-// Lossless repacked CPU weight cache for Q4_K / Q6_K.
-//
-// Raw GGUF super-blocks are 144/210 bytes: non-power-of-two, unaligned, and
-// their packed 6-bit scale/min tables are re-decoded with `get_scale_min_k4`
-// on every token. The repacked form keeps the exact quantized payload (zero
-// lossy steps) but stores the super-block header pre-decoded:
-//   * Q4_K: 148-byte unit — f16 d/dmin, byte-aligned scales and mins
-//     (0..63), then the untouched 128-byte nibble payload.
-//   * Q6_K: 210-byte unit — f16 d, clean signed scale lanes, then the
-//     untouched ql/qh payloads in GGUF order so the merge shuffles stay valid.
-// Rows are interleaved in 4-row tiles ordered k-major: for every K
-// super-block the four output rows sit contiguously, so a decode GEMV walks
-// one sequential hardware-prefetched stream while sharing one BlockQ8_K
-// load across four rows. Units stay byte-lean on purpose: decode is
-// DRAM-bandwidth bound, so formats that expand the payload (for example
-// nibble-isolated Q4_K at 2.2x bytes) cost more than the unpacking they save.
-// Every repacked kernel performs the same integer arithmetic and f32 update
-// order as the raw kernels, so results match them bit for bit.
-// ----------------------------------------------------------------------------
-
+// One cache-line aligned tile per (four output rows, 256 input columns).
+// The inner dimension is one AVX2 vector. Adjacent vectors use the same
+// activation lanes, so decoding visits all four rows in one forward stream.
+// Q4 stores codes 0..15 and [scale; 8], [min; 8]. Q6 stores codes 0..63
+// and signed scales. Keep the +32 bias for vpmaddubsw and the original
+// bsums correction: moving it between SIMD lanes changes float rounding.
 pub const REPACK_TILE_ROWS: usize = 4;
 
-#[derive(Clone)]
-#[repr(C)]
-pub struct RepackedQ4Block {
-    pub d: u16,
-    pub dmin: u16,
-    pub scales: [u8; 8],
-    pub mins: [u8; 8],
-    pub quants: [u8; 128],
+#[repr(C, align(64))]
+pub struct RepackedTile {
+    qs: [[[u8; 32]; REPACK_TILE_ROWS]; 8],
+    scales: [[i8; 16]; REPACK_TILE_ROWS],
+    d: [u16; REPACK_TILE_ROWS],
+    dmin: [u16; REPACK_TILE_ROWS],
 }
 
-impl RepackedQ4Block {
-    pub const ZERO: Self = Self {
-        d: 0,
-        dmin: 0,
-        scales: [0; 8],
-        mins: [0; 8],
-        quants: [0; 128],
-    };
-}
-
-#[derive(Clone)]
-#[repr(C)]
-pub struct RepackedQ6Block {
-    pub d: u16,
-    pub scales: [i8; 16],
-    pub ql: [u8; 128],
-    pub qh: [u8; 64],
-}
-
-impl RepackedQ6Block {
-    pub const ZERO: Self = Self {
-        d: 0,
-        scales: [0; 16],
-        ql: [0; 128],
-        qh: [0; 64],
-    };
-}
-
-pub enum RepackedBlocks {
-    Q4K(Vec<RepackedQ4Block>),
-    Q6K(Vec<RepackedQ6Block>),
-}
-
-/// Repacked copy of one weight matrix. Block `(tile, k, lane)` — row
-/// `tile * REPACK_TILE_ROWS + lane`, super-block `k` — lives at index
-/// `(tile * nb + k) * REPACK_TILE_ROWS + lane`.
 pub struct RepackedWeights {
     pub rows: usize,
     pub cols: usize,
-    pub blocks: RepackedBlocks,
+    dtype: DType,
+    tiles: Vec<RepackedTile>,
 }
 
-/// Runtime gate for every repacked path. Repacking only pays off behind the
-/// AVX2 kernels that consume it, so non-x86 hosts never build a cache.
+// VNNI and NEON have their own accumulation orders. Preserve those
+// dispatches instead of replacing them with an AVX2 or scalar reduction.
+pub(crate) fn avx2_runtime_present() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx2_fma_f16c() && !has_avx512_vnni()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+impl RepackedTile {
+    const ZERO: Self = Self {
+        qs: [[[0; 32]; 4]; 8],
+        scales: [[0; 16]; 4],
+        d: [0; 4],
+        dmin: [0; 4],
+    };
+
+    fn pack_row(&mut self, lane: usize, raw: &[u8], q6: bool) {
+        if q6 {
+            self.d[lane] = read_u16_le(raw, 208);
+            for i in 0..16 {
+                self.scales[lane][i] = raw[192 + i] as i8;
+            }
+            for g in 0..8 {
+                let lo = 64 * (g / 4) + 32 * (g % 2);
+                let hi = 128 + 32 * (g / 4);
+                for i in 0..32 {
+                    self.qs[g][lane][i] = ((raw[lo + i] >> (4 * ((g / 2) % 2))) & 15)
+                        | (((raw[hi + i] >> (2 * (g % 4))) & 3) << 4);
+                }
+            }
+        } else {
+            self.d[lane] = read_u16_le(raw, 0);
+            self.dmin[lane] = read_u16_le(raw, 2);
+            for g in 0..8 {
+                let (sc, min) = get_scale_min_k4(g, &raw[4..16]);
+                self.scales[lane][g] = sc as i8;
+                self.scales[lane][g + 8] = min as i8;
+                for i in 0..32 {
+                    self.qs[g][lane][i] = (raw[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn avx2_runtime_present() -> bool {
-    has_avx2_fma_f16c()
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn avx2_runtime_present() -> bool {
-    false
-}
-
-fn repack_q4_k_tile(
-    data: &[u8],
-    rows: usize,
-    row_bytes: usize,
-    nb: usize,
-    tile: usize,
-    out: &mut [RepackedQ4Block],
-) {
-    for k in 0..nb {
-        for lane in 0..REPACK_TILE_ROWS {
-            let row = tile * REPACK_TILE_ROWS + lane;
-            let blk = &mut out[k * REPACK_TILE_ROWS + lane];
-            if row >= rows {
-                *blk = RepackedQ4Block::ZERO;
-                continue;
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn pack_tile_avx2<const Q6: bool>(dst: *mut RepackedTile, src: *const u8, stride: usize) {
+    // Write directly into spare capacity. Each full tile is owned by one
+    // worker and no references to uninitialized fields are constructed.
+    let qs = std::ptr::addr_of_mut!((*dst).qs).cast::<__m256i>();
+    for r in 0..4 {
+        let w = src.add(r * stride);
+        let sc = std::ptr::addr_of_mut!((*dst).scales[r]).cast();
+        if Q6 {
+            (*dst).d[r] = w.add(208).cast::<u16>().read_unaligned();
+            (*dst).dmin[r] = 0;
+            _mm_store_si128(sc, _mm_loadu_si128(w.add(192).cast()));
+            for h in 0..2 {
+                let lo0 = _mm256_loadu_si256(w.add(h * 64).cast());
+                let lo1 = _mm256_loadu_si256(w.add(h * 64 + 32).cast());
+                let hi = _mm256_loadu_si256(w.add(128 + h * 32).cast());
+                let p = qs.add(16 * h + r);
+                _mm256_store_si256(p, unpack_q6::<0>(lo0, hi));
+                _mm256_store_si256(p.add(4), unpack_q6::<1>(lo1, hi));
+                _mm256_store_si256(p.add(8), unpack_q6::<2>(lo0, hi));
+                _mm256_store_si256(p.add(12), unpack_q6::<3>(lo1, hi));
             }
-            let base = row * row_bytes + k * Q4_K_BLOCK_BYTES;
-            blk.d = read_u16_le(data, base);
-            blk.dmin = read_u16_le(data, base + 2);
-            let scales = &data[base + 4..base + 16];
-            for j in 0..8 {
-                let (sc, min) = get_scale_min_k4(j, scales);
-                blk.scales[j] = sc;
-                blk.mins[j] = min;
+        } else {
+            (*dst).d[r] = w.cast::<u16>().read_unaligned();
+            (*dst).dmin[r] = w.add(2).cast::<u16>().read_unaligned();
+            let sm = unpack_q4_scale_mins(w);
+            _mm_store_si128(
+                sc,
+                _mm_packus_epi16(
+                    _mm256_castsi256_si128(sm),
+                    _mm256_extracti128_si256::<1>(sm),
+                ),
+            );
+            let mask = _mm256_set1_epi8(15);
+            for j in 0..4 {
+                let raw = _mm256_loadu_si256(w.add(16 + 32 * j).cast());
+                _mm256_store_si256(qs.add(8 * j + r), _mm256_and_si256(raw, mask));
+                _mm256_store_si256(
+                    qs.add(8 * j + r + 4),
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(raw), mask),
+                );
             }
-            blk.quants.copy_from_slice(&data[base + 16..base + 144]);
         }
     }
 }
 
-fn repack_q6_k_tile(
-    data: &[u8],
-    rows: usize,
-    row_bytes: usize,
-    nb: usize,
-    tile: usize,
-    out: &mut [RepackedQ6Block],
-) {
-    for k in 0..nb {
-        for lane in 0..REPACK_TILE_ROWS {
-            let row = tile * REPACK_TILE_ROWS + lane;
-            let blk = &mut out[k * REPACK_TILE_ROWS + lane];
-            if row >= rows {
-                *blk = RepackedQ6Block::ZERO;
-                continue;
-            }
-            let base = row * row_bytes + k * Q6_K_BLOCK_BYTES;
-            blk.d = read_u16_le(data, base + 208);
-            for j in 0..16 {
-                blk.scales[j] = data[base + 192 + j] as i8;
-            }
-            blk.ql.copy_from_slice(&data[base..base + 128]);
-            blk.qh.copy_from_slice(&data[base + 128..base + 192]);
-        }
-    }
-}
-
-/// Build the repacked copy of a Q4_K or Q6_K tensor, spreading tiles across
-/// the caller's thread pool. Lossless: every scale, min, and quantized code
-/// is copied verbatim. The buffer is allocated uninitialized and every unit
-/// (including tile padding) is written by the workers, so first-touch page
-/// faults also parallelize instead of serializing in a zeroing memset.
 pub fn repack_weights(
     dtype: DType,
     data: &[u8],
@@ -2980,49 +2952,77 @@ pub fn repack_weights(
     row_bytes: usize,
     pool: &crate::thread_pool::ThreadPool,
 ) -> RepackedWeights {
-    let nb = cols / 256;
-    let tiles = rows.div_ceil(REPACK_TILE_ROWS);
-    let _profile = crate::cpu_profile::Timer::new("Repack");
-    let blocks = match dtype {
-        DType::Q4_K => {
-            let mut blocks =
-                Box::<[RepackedQ4Block]>::new_uninit_slice(tiles * nb * REPACK_TILE_ROWS);
-            let addr = blocks.as_mut_ptr() as usize;
-            pool.parallel_for(tiles, |first, end| {
-                for tile in first..end {
-                    let units = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (addr as *mut RepackedQ4Block)
-                                .add(tile * nb * REPACK_TILE_ROWS),
-                            nb * REPACK_TILE_ROWS,
-                        )
-                    };
-                    repack_q4_k_tile(data, rows, row_bytes, nb, tile, units);
-                }
-            });
-            RepackedBlocks::Q4K(Vec::from(unsafe { blocks.assume_init() }))
-        }
-        DType::Q6_K => {
-            let mut blocks =
-                Box::<[RepackedQ6Block]>::new_uninit_slice(tiles * nb * REPACK_TILE_ROWS);
-            let addr = blocks.as_mut_ptr() as usize;
-            pool.parallel_for(tiles, |first, end| {
-                for tile in first..end {
-                    let units = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (addr as *mut RepackedQ6Block)
-                                .add(tile * nb * REPACK_TILE_ROWS),
-                            nb * REPACK_TILE_ROWS,
-                        )
-                    };
-                    repack_q6_k_tile(data, rows, row_bytes, nb, tile, units);
-                }
-            });
-            RepackedBlocks::Q6K(Vec::from(unsafe { blocks.assume_init() }))
-        }
-        _ => unreachable!("repack_weights only accepts Q4_K/Q6_K"),
+    try_repack_weights(dtype, data, rows, cols, row_bytes, pool)
+        .expect("invalid or oversized Q4_K/Q6_K matrix")
+}
+
+pub(crate) fn try_repack_weights(
+    dtype: DType,
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    pool: &crate::thread_pool::ThreadPool,
+) -> Option<RepackedWeights> {
+    let bytes = match dtype {
+        DType::Q4_K => Q4_K_BLOCK_BYTES,
+        DType::Q6_K => Q6_K_BLOCK_BYTES,
+        _ => return None,
     };
-    RepackedWeights { rows, cols, blocks }
+    let nb = cols / 256;
+    if nb == 0
+        || !cols.is_multiple_of(256)
+        || nb.checked_mul(bytes)? > row_bytes
+        || rows.checked_mul(row_bytes)? > data.len()
+    {
+        return None;
+    }
+    let groups = rows.div_ceil(REPACK_TILE_ROWS);
+    let len = groups.checked_mul(nb)?;
+    let _profile = crate::cpu_profile::Timer::new("Repack");
+    let mut tiles = Vec::<RepackedTile>::new();
+    tiles.try_reserve_exact(len).ok()?;
+    let addr = tiles.as_mut_ptr() as usize;
+    let q6 = dtype == DType::Q6_K;
+    #[cfg(target_arch = "x86_64")]
+    let simd = has_avx2_fma_f16c();
+    pool.parallel_for(groups, |first, end| {
+        for group in first..end {
+            let start = group * REPACK_TILE_ROWS;
+            let count = (rows - start).min(REPACK_TILE_ROWS);
+            for k in 0..nb {
+                let offset = start * row_bytes + k * bytes;
+                // Disjoint groups, each (group, k) initialized exactly once.
+                let dst = unsafe { (addr as *mut RepackedTile).add(group * nb + k) };
+                #[cfg(target_arch = "x86_64")]
+                if simd && count == REPACK_TILE_ROWS {
+                    unsafe {
+                        let w = data.as_ptr().add(offset);
+                        if q6 {
+                            pack_tile_avx2::<true>(dst, w, row_bytes);
+                        } else {
+                            pack_tile_avx2::<false>(dst, w, row_bytes);
+                        }
+                    }
+                    continue;
+                }
+                let mut tile = RepackedTile::ZERO;
+                for r in 0..count {
+                    let i = offset + r * row_bytes;
+                    tile.pack_row(r, &data[i..i + bytes], q6);
+                }
+                unsafe { dst.write(tile) };
+            }
+        }
+    });
+    // parallel_for joins all writers before returning.
+    unsafe { tiles.set_len(len) };
+    Some(RepackedWeights {
+        rows,
+        cols,
+        dtype,
+        tiles,
+    })
 }
 
 impl RepackedWeights {
@@ -3030,534 +3030,224 @@ impl RepackedWeights {
         self.cols / 256
     }
 
-    pub fn q4(&self) -> Option<&[RepackedQ4Block]> {
-        match &self.blocks {
-            RepackedBlocks::Q4K(blocks) => Some(blocks),
-            _ => None,
-        }
+    pub fn q4(&self) -> Option<&[RepackedTile]> {
+        (self.dtype == DType::Q4_K).then_some(&self.tiles)
+    }
+    pub fn q6(&self) -> Option<&[RepackedTile]> {
+        (self.dtype == DType::Q6_K).then_some(&self.tiles)
     }
 
-    pub fn q6(&self) -> Option<&[RepackedQ6Block]> {
-        match &self.blocks {
-            RepackedBlocks::Q6K(blocks) => Some(blocks),
-            _ => None,
-        }
-    }
-
-    /// Four-row interleaved decode GEMV over one tile: `out[r]` is the dot
-    /// product of row `tile * REPACK_TILE_ROWS + r` with `x`.
-    pub fn vec_dot_tile(&self, tile: usize, x: &[BlockQ8_K], out: &mut [f32; REPACK_TILE_ROWS]) {
+    fn dot<const N: usize>(&self, group: usize, lane: usize, x: &[BlockQ8_K]) -> [f32; N] {
         let nb = self.nb();
+        let tiles = &self.tiles[group * nb..][..nb];
+        let x = &x[..nb];
         #[cfg(target_arch = "x86_64")]
         if has_avx2_fma_f16c() {
             unsafe {
-                match &self.blocks {
-                    RepackedBlocks::Q4K(blocks) => vec_dot_q4_k_repacked_tile_avx2(
-                        &blocks[tile * nb * REPACK_TILE_ROWS..(tile + 1) * nb * REPACK_TILE_ROWS],
-                        x,
-                        nb,
-                        out,
-                    ),
-                    RepackedBlocks::Q6K(blocks) => vec_dot_q6_k_repacked_tile_avx2(
-                        &blocks[tile * nb * REPACK_TILE_ROWS..(tile + 1) * nb * REPACK_TILE_ROWS],
-                        x,
-                        nb,
-                        out,
-                    ),
-                }
+                return if self.dtype == DType::Q6_K {
+                    dot_repacked_avx2::<true, N>(tiles, lane, x)
+                } else {
+                    dot_repacked_avx2::<false, N>(tiles, lane, x)
+                };
             }
-            return;
         }
-        for lane in 0..REPACK_TILE_ROWS {
-            out[lane] = self.vec_dot_row_scalar(tile, lane, x, nb);
-        }
+        std::array::from_fn(|r| dot_repacked_scalar(tiles, lane + r, x, self.dtype == DType::Q6_K))
     }
 
-    /// Strided single-row decode GEMV for tile-edge rows.
+    pub fn vec_dot_tile(&self, tile: usize, x: &[BlockQ8_K], out: &mut [f32; REPACK_TILE_ROWS]) {
+        *out = self.dot(tile, 0, x);
+    }
     pub fn vec_dot_row(&self, row: usize, x: &[BlockQ8_K]) -> f32 {
-        let nb = self.nb();
-        let tile = row / REPACK_TILE_ROWS;
-        let lane = row % REPACK_TILE_ROWS;
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma_f16c() {
-            return unsafe {
-                match &self.blocks {
-                    RepackedBlocks::Q4K(blocks) => {
-                        vec_dot_q4_k_repacked_row_avx2(blocks, tile, lane, x, nb)
-                    }
-                    RepackedBlocks::Q6K(blocks) => {
-                        vec_dot_q6_k_repacked_row_avx2(blocks, tile, lane, x, nb)
-                    }
-                }
-            };
-        }
-        self.vec_dot_row_scalar(tile, lane, x, nb)
+        self.dot::<1>(row / 4, row % 4, x)[0]
     }
+}
 
-    fn vec_dot_row_scalar(&self, tile: usize, lane: usize, x: &[BlockQ8_K], nb: usize) -> f32 {
-        match &self.blocks {
-            RepackedBlocks::Q4K(blocks) => vec_dot_q4_k_repacked_scalar(blocks, tile, lane, x, nb),
-            RepackedBlocks::Q6K(blocks) => vec_dot_q6_k_repacked_scalar(blocks, tile, lane, x, nb),
+fn dot_repacked_scalar(tiles: &[RepackedTile], r: usize, x: &[BlockQ8_K], q6: bool) -> f32 {
+    let mut total = 0.0;
+    for (tile, xb) in tiles.iter().zip(x) {
+        let sc = &tile.scales[r];
+        let mut sum = 0i32;
+        let mut mins = 0i32;
+        for g in 0..8 {
+            for i in 0..32 {
+                let code = tile.qs[g][r][i] as i32;
+                let value = if q6 {
+                    (code - 32) * sc[2 * g + i / 16] as i32
+                } else {
+                    code * sc[g] as i32
+                };
+                sum += value * xb.qs[g * 32 + i] as i32;
+            }
+            if !q6 {
+                mins += sc[g + 8] as i32 * (xb.bsums[2 * g] as i32 + xb.bsums[2 * g + 1] as i32);
+            }
         }
+        total += f16_to_f32_scalar(tile.d[r]) * xb.d * sum as f32
+            - f16_to_f32_scalar(tile.dmin[r]) * xb.d * mins as f32;
     }
+    total
 }
 
 pub fn vec_dot_q4_k_repacked_scalar(
-    blocks: &[RepackedQ4Block],
+    blocks: &[RepackedTile],
     tile: usize,
     lane: usize,
     x: &[BlockQ8_K],
     nb: usize,
 ) -> f32 {
-    let mut total = 0.0;
-    for k in 0..nb {
-        let blk = &blocks[(tile * nb + k) * REPACK_TILE_ROWS + lane];
-        let xb = &x[k];
-        let d = f16_to_f32_scalar(blk.d) * xb.d;
-        let dmin = f16_to_f32_scalar(blk.dmin) * xb.d;
-        let mut sumi = 0i32;
-        let mut sum_mins = 0i32;
-        for c in 0..4 {
-            let sc0 = blk.scales[2 * c] as i32;
-            let sc1 = blk.scales[2 * c + 1] as i32;
-            sum_mins += blk.mins[2 * c] as i32
-                * (xb.bsums[4 * c] as i32 + xb.bsums[4 * c + 1] as i32);
-            sum_mins += blk.mins[2 * c + 1] as i32
-                * (xb.bsums[4 * c + 2] as i32 + xb.bsums[4 * c + 3] as i32);
-            let q4 = &blk.quants[32 * c..32 * c + 32];
-            let q8 = &xb.qs[64 * c..64 * c + 64];
-            let mut s0 = 0i32;
-            let mut s1 = 0i32;
-            for l in 0..32 {
-                s0 += (q4[l] & 0x0f) as i32 * q8[l] as i32;
-                s1 += (q4[l] >> 4) as i32 * q8[l + 32] as i32;
-            }
-            sumi += sc0 * s0 + sc1 * s1;
-        }
-        total += d * sumi as f32 - dmin * sum_mins as f32;
-    }
-    total
+    dot_repacked_scalar(&blocks[tile * nb..][..nb], lane, &x[..nb], false)
 }
-
 pub fn vec_dot_q6_k_repacked_scalar(
-    blocks: &[RepackedQ6Block],
+    blocks: &[RepackedTile],
     tile: usize,
     lane: usize,
     x: &[BlockQ8_K],
     nb: usize,
 ) -> f32 {
-    let mut total = 0.0;
-    for k in 0..nb {
-        let blk = &blocks[(tile * nb + k) * REPACK_TILE_ROWS + lane];
-        let xb = &x[k];
-        let d = f16_to_f32_scalar(blk.d) * xb.d;
-        let mut sumi = 0i32;
-        for h in 0..2 {
-            let ql = &blk.ql[64 * h..64 * h + 64];
-            let qh = &blk.qh[32 * h..32 * h + 32];
-            let sc = &blk.scales[8 * h..8 * h + 8];
-            let q8 = &xb.qs[128 * h..128 * h + 128];
-            for l in 0..32 {
-                let is = l / 16;
-                let q1 = (((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i32) - 32;
-                let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
-                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
-                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
-                sumi += (sc[is] as i32) * q1 * q8[l] as i32
-                    + (sc[is + 2] as i32) * q2 * q8[l + 32] as i32
-                    + (sc[is + 4] as i32) * q3 * q8[l + 64] as i32
-                    + (sc[is + 6] as i32) * q4 * q8[l + 96] as i32;
-            }
-        }
-        total += d * sumi as f32;
-    }
-    total
-}
-
-// The AVX2 repacked kernels mirror the raw kernels operation for operation:
-// identical integer lanes, identical per-block f32 updates, identical k
-// order. Results are therefore bit-identical to the raw AVX2 kernels (and to
-// the scalar references), which keeps greedy decoding exactly stable.
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn q4_k_repacked_block_acc_avx2(
-    blk: &RepackedQ4Block,
-    xb: &BlockQ8_K,
-    q8s: __m128i,
-    acc: __m256,
-    acc_m: __m128,
-) -> (__m256, __m128) {
-    let m4 = _mm256_set1_epi8(0x0f);
-    let dm = _mm_cvtph_ps(_mm_cvtsi32_si128(read_u32_le_unchecked(blk as *const _ as *const u8) as i32));
-    let d = _mm_cvtss_f32(dm) * xb.d;
-    let dmin = -_mm_cvtss_f32(_mm_shuffle_ps::<0x55>(dm, dm)) * xb.d;
-
-    // scales[0..8] and mins[0..8] are contiguous: one load rebuilds the exact
-    // 16-lane scales+mins vector the raw kernel derives via bit unpacking.
-    let mins_and_scales = _mm256_cvtepu8_epi16(_mm_loadu_si128(blk.scales.as_ptr().cast()));
-    let prod = _mm_madd_epi16(_mm256_extracti128_si256::<1>(mins_and_scales), q8s);
-    let acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
-
-    let sc128 = _mm256_extracti128_si256::<0>(mins_and_scales);
-    let scales = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(sc128), sc128);
-    let mut q4 = blk.quants.as_ptr();
-    let mut q8 = xb.qs.as_ptr();
-    let mut sumi = _mm256_setzero_si256();
-    for j in 0..4 {
-        let scale_l = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j));
-        let scale_h = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j + 1));
-        let bits = _mm256_loadu_si256(q4 as *const __m256i);
-        q4 = q4.add(32);
-        let q4l = _mm256_and_si256(bits, m4);
-        let q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), m4);
-        let q8l = _mm256_loadu_si256(q8 as *const __m256i);
-        q8 = q8.add(32);
-        let p16l = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(q4l, q8l));
-        let q8h = _mm256_loadu_si256(q8 as *const __m256i);
-        q8 = q8.add(32);
-        let p16h = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(q4h, q8h));
-        sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
-    }
-    let acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
-    (acc, acc_m)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn vec_dot_q4_k_repacked_tile_avx2(
-    units: &[RepackedQ4Block],
-    x: &[BlockQ8_K],
-    nb: usize,
-    out: &mut [f32; REPACK_TILE_ROWS],
-) {
-    let mut acc = [_mm256_setzero_ps(); REPACK_TILE_ROWS];
-    let mut acc_m = [_mm_setzero_ps(); REPACK_TILE_ROWS];
-    let base = units.as_ptr();
-    let xp = x.as_ptr();
-    for k in 0..nb {
-        let xb = &*xp.add(k);
-        if k + 1 < nb {
-            _mm_prefetch(base.add((k + 1) * REPACK_TILE_ROWS).cast(), _MM_HINT_T0);
-        }
-        let q8sums = _mm256_loadu_si256(xb.bsums.as_ptr().cast());
-        let q8s = _mm_hadd_epi16(
-            _mm256_extracti128_si256::<0>(q8sums),
-            _mm256_extracti128_si256::<1>(q8sums),
-        );
-        for r in 0..REPACK_TILE_ROWS {
-            let blk = &*base.add(k * REPACK_TILE_ROWS + r);
-            (acc[r], acc_m[r]) = q4_k_repacked_block_acc_avx2(blk, xb, q8s, acc[r], acc_m[r]);
-        }
-    }
-    for r in 0..REPACK_TILE_ROWS {
-        out[r] = hsum256_ps(acc[r]) + hsum128_ps(acc_m[r]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn vec_dot_q4_k_repacked_row_avx2(
-    blocks: &[RepackedQ4Block],
-    tile: usize,
-    lane: usize,
-    x: &[BlockQ8_K],
-    nb: usize,
-) -> f32 {
-    let mut acc = _mm256_setzero_ps();
-    let mut acc_m = _mm_setzero_ps();
-    for k in 0..nb {
-        let blk = &blocks[(tile * nb + k) * REPACK_TILE_ROWS + lane];
-        let xb = &x[k];
-        let q8sums = _mm256_loadu_si256(xb.bsums.as_ptr().cast());
-        let q8s = _mm_hadd_epi16(
-            _mm256_extracti128_si256::<0>(q8sums),
-            _mm256_extracti128_si256::<1>(q8sums),
-        );
-        (acc, acc_m) = q4_k_repacked_block_acc_avx2(blk, xb, q8s, acc, acc_m);
-    }
-    hsum256_ps(acc) + hsum128_ps(acc_m)
+    dot_repacked_scalar(&blocks[tile * nb..][..nb], lane, &x[..nb], true)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn q6_k_repacked_block_sum_avx2(
-    blk: &RepackedQ6Block,
-    xb: &BlockQ8_K,
-    sums: __m256i,
-) -> __m256i {
-    let scales = _mm256_cvtepi8_epi16(_mm_loadu_si128(blk.scales.as_ptr().cast()));
-    let mut sum = _mm256_sub_epi32(
-        _mm256_setzero_si256(),
-        _mm256_slli_epi32::<5>(_mm256_madd_epi16(sums, scales)),
-    );
-    let ql = blk.ql.as_ptr();
-    let qh = blk.qh.as_ptr();
-    for h in 0..2 {
-        let scales = if h == 0 {
-            _mm256_permute2x128_si256::<0x00>(scales, scales)
-        } else {
-            _mm256_permute2x128_si256::<0x11>(scales, scales)
-        };
-        let hi = _mm256_loadu_si256(qh.add(h * 32).cast());
-        let lo0 = _mm256_loadu_si256(ql.add(h * 64).cast());
-        let lo1 = _mm256_loadu_si256(ql.add(h * 64 + 32).cast());
-        macro_rules! part {
-            ($part:literal, $lo:ident) => {{
-                let xq = _mm256_loadu_si256(xb.qs.as_ptr().add(h * 128 + $part * 32).cast());
-                let weight = unpack_q6::<$part>($lo, hi);
-                let scale = _mm256_shuffle_epi8(scales, scale_shuffle_q6($part));
-                _mm256_madd_epi16(scale, _mm256_maddubs_epi16(weight, xq))
-            }};
-        }
-        let lo = _mm256_add_epi32(part!(0, lo0), part!(1, lo1));
-        let hi = _mm256_add_epi32(part!(2, lo0), part!(3, lo1));
-        sum = _mm256_add_epi32(sum, _mm256_add_epi32(lo, hi));
-    }
-    sum
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn vec_dot_q6_k_repacked_tile_avx2(
-    units: &[RepackedQ6Block],
-    x: &[BlockQ8_K],
-    nb: usize,
-    out: &mut [f32; REPACK_TILE_ROWS],
-) {
-    let mut acc = [_mm256_setzero_ps(); REPACK_TILE_ROWS];
-    let base = units.as_ptr();
-    let xp = x.as_ptr();
-    for k in 0..nb {
-        let xb = &*xp.add(k);
-        if k + 1 < nb {
-            _mm_prefetch(base.add((k + 1) * REPACK_TILE_ROWS).cast(), _MM_HINT_T0);
-        }
-        let sums = _mm256_loadu_si256(xb.bsums.as_ptr().cast());
-        for r in 0..REPACK_TILE_ROWS {
-            let blk = &*base.add(k * REPACK_TILE_ROWS + r);
-            let d = f16_to_f32_fast(blk.d) * xb.d;
-            let sum = q6_k_repacked_block_sum_avx2(blk, xb, sums);
-            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum), acc[r]);
-        }
-    }
-    for r in 0..REPACK_TILE_ROWS {
-        out[r] = hsum256_ps(acc[r]);
+unsafe fn repacked_scale<const Q6: bool>(sc: &[i8; 16], g: usize) -> __m256i {
+    if Q6 {
+        _mm256_set_m128i(
+            _mm_set1_epi16(sc[2 * g + 1] as i16),
+            _mm_set1_epi16(sc[2 * g] as i16),
+        )
+    } else {
+        _mm256_set1_epi16(sc[g] as i16)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn vec_dot_q6_k_repacked_row_avx2(
-    blocks: &[RepackedQ6Block],
-    tile: usize,
+unsafe fn dot_repacked_avx2<const Q6: bool, const N: usize>(
+    tiles: &[RepackedTile],
     lane: usize,
     x: &[BlockQ8_K],
-    nb: usize,
-) -> f32 {
-    let mut acc = _mm256_setzero_ps();
-    for k in 0..nb {
-        let blk = &blocks[(tile * nb + k) * REPACK_TILE_ROWS + lane];
-        let xb = &x[k];
+) -> [f32; N] {
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut acc_m = [_mm_setzero_ps(); N];
+    for (tile, xb) in tiles.iter().zip(x) {
         let sums = _mm256_loadu_si256(xb.bsums.as_ptr().cast());
-        let d = f16_to_f32_fast(blk.d) * xb.d;
-        let sum = q6_k_repacked_block_sum_avx2(blk, xb, sums);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum), acc);
+        let q8s = _mm_hadd_epi16(
+            _mm256_castsi256_si128(sums),
+            _mm256_extracti128_si256::<1>(sums),
+        );
+        let mut dots = [_mm256_setzero_si256(); N];
+        for g in 0..8 {
+            let a = _mm256_loadu_si256(xb.qs.as_ptr().add(g * 32).cast());
+            for i in 0..N {
+                let r = lane + i;
+                let w = _mm256_load_si256(tile.qs[g][r].as_ptr().cast());
+                let sc = repacked_scale::<Q6>(&tile.scales[r], g);
+                let dot = _mm256_madd_epi16(sc, _mm256_maddubs_epi16(w, a));
+                dots[i] = _mm256_add_epi32(dots[i], dot);
+            }
+        }
+        for i in 0..N {
+            let r = lane + i;
+            let sc = _mm_load_si128(tile.scales[r].as_ptr().cast());
+            if Q6 {
+                let corr = _mm256_madd_epi16(sums, _mm256_cvtepi8_epi16(sc));
+                dots[i] = _mm256_sub_epi32(dots[i], _mm256_slli_epi32::<5>(corr));
+            } else {
+                let mins = _mm_cvtepu8_epi16(_mm_srli_si128::<8>(sc));
+                let prod = _mm_madd_epi16(mins, q8s);
+                let m = -f16_to_f32_fast(tile.dmin[r]) * xb.d;
+                acc_m[i] = _mm_fmadd_ps(_mm_set1_ps(m), _mm_cvtepi32_ps(prod), acc_m[i]);
+            }
+            let d = f16_to_f32_fast(tile.d[r]) * xb.d;
+            acc[i] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(dots[i]), acc[i]);
+        }
     }
-    hsum256_ps(acc)
+    let mut out = [0.0; N];
+    for i in 0..N {
+        out[i] = hsum256_ps(acc[i]);
+        if !Q6 {
+            out[i] += hsum128_ps(acc_m[i]);
+        }
+    }
+    out
 }
 
-/// Batched prefill for one repacked Q4_K row against eight token-major
-/// activation vectors. Mirrors `gemm_q4_k_row_avx2::<8>` exactly.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn gemm_q4_k_repacked_row8_avx2(
-    blocks: &[RepackedQ4Block],
+pub(crate) unsafe fn gemm_repacked_row8_avx2<const Q6: bool>(
+    blocks: &[RepackedTile],
     row: usize,
     xg: &[BlockQ8_K],
     nb: usize,
     out: &mut [f32; 8],
 ) {
-    let tile = row / REPACK_TILE_ROWS;
-    let lane = row % REPACK_TILE_ROWS;
-    let rowbase = tile * nb * REPACK_TILE_ROWS + lane;
-    let mut total = [0.0f32; 8];
+    let r = row % 4;
+    let mut total = [0.0; 8];
     for b in 0..nb {
-        let blk = &blocks[rowbase + b * REPACK_TILE_ROWS];
-        let dw = f16_to_f32_scalar(blk.d);
-        let dminw = -f16_to_f32_scalar(blk.dmin);
-        let mins_and_scales = _mm256_cvtepu8_epi16(_mm_loadu_si128(blk.scales.as_ptr().cast()));
-        let sc128 = _mm256_extracti128_si256::<0>(mins_and_scales);
-        let scales = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(sc128), sc128);
-        let mins = _mm256_extracti128_si256::<1>(mins_and_scales);
-        let mut acc: [__m256i; 8] = std::array::from_fn(|_| _mm256_setzero_si256());
-        let mut corr = [0.0f32; 8];
-        for t in 0..8 {
-            let x = &xg[t * nb + b];
-            let q8sums = _mm256_loadu_si256(x.bsums.as_ptr().cast());
-            let q8s = _mm_hadd_epi16(
-                _mm256_extracti128_si256::<0>(q8sums),
-                _mm256_extracti128_si256::<1>(q8sums),
-            );
-            let prod = _mm_madd_epi16(mins, q8s);
-            corr[t] = dminw * x.d * hsum128_ps(_mm_cvtepi32_ps(prod));
-        }
-        let mask0f = _mm256_set1_epi8(0x0f);
-        for c in 0..4 {
-            let scale_l = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * c));
-            let scale_h = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * c + 1));
-            let raw = _mm256_loadu_si256(blk.quants.as_ptr().add(32 * c).cast());
-            let lo = _mm256_and_si256(raw, mask0f);
-            let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(raw), mask0f);
+        let tile = &blocks[row / 4 * nb + b];
+        let mut dots = [_mm256_setzero_si256(); 8];
+        for g in 0..8 {
+            let w = _mm256_load_si256(tile.qs[g][r].as_ptr().cast());
+            let sc = repacked_scale::<Q6>(&tile.scales[r], g);
             for t in 0..8 {
-                let x = &xg[t * nb + b];
-                let q8p = x.qs.as_ptr().add(64 * c);
-                let xlo = _mm256_loadu_si256(q8p as *const __m256i);
-                let xhi = _mm256_loadu_si256(q8p.add(32) as *const __m256i);
-                let plo = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(lo, xlo));
-                let phi = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(hi, xhi));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_add_epi32(plo, phi));
+                let a = _mm256_loadu_si256(xg[t * nb + b].qs.as_ptr().add(g * 32).cast());
+                let dot = _mm256_madd_epi16(sc, _mm256_maddubs_epi16(w, a));
+                dots[t] = _mm256_add_epi32(dots[t], dot);
             }
         }
+        let sc = _mm256_cvtepi8_epi16(_mm_load_si128(tile.scales[r].as_ptr().cast()));
+        let d = f16_to_f32_fast(tile.d[r]);
+        let m = -f16_to_f32_fast(tile.dmin[r]);
         for t in 0..8 {
-            let xd = xg[t * nb + b].d;
-            total[t] += dw * xd * hsum256_epi32(acc[t]) as f32 + corr[t];
+            let x = &xg[t * nb + b];
+            let sums = _mm256_loadu_si256(x.bsums.as_ptr().cast());
+            if Q6 {
+                let corr = _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc, sums));
+                total[t] += d * x.d * hsum256_epi32(_mm256_sub_epi32(dots[t], corr)) as f32;
+            } else {
+                let q8s = _mm_hadd_epi16(
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
+                );
+                let min_dot = _mm_madd_epi16(_mm256_extracti128_si256::<1>(sc), q8s);
+                let corr = m * x.d * hsum128_ps(_mm_cvtepi32_ps(min_dot));
+                total[t] += d * x.d * hsum256_epi32(dots[t]) as f32 + corr;
+            }
         }
     }
     *out = total;
 }
 
-/// Batched prefill for one repacked Q6_K row against eight token-major
-/// activation vectors. Mirrors `gemm_q6_k_row_avx2::<8>` exactly.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn gemm_q6_k_repacked_row8_avx2(
-    blocks: &[RepackedQ6Block],
+pub fn gemm_repacked_row8(
+    w: &RepackedWeights,
     row: usize,
     xg: &[BlockQ8_K],
     nb: usize,
     out: &mut [f32; 8],
 ) {
-    let tile = row / REPACK_TILE_ROWS;
-    let lane = row % REPACK_TILE_ROWS;
-    let rowbase = tile * nb * REPACK_TILE_ROWS + lane;
-    let mask0f = _mm256_set1_epi8(0x0f);
-    let mask03 = _mm256_set1_epi8(0x03);
-    let mut total = [0.0f32; 8];
-    for b in 0..nb {
-        let blk = &blocks[rowbase + b * REPACK_TILE_ROWS];
-        let dw = f16_to_f32_fast(blk.d);
-        let mut acc: [__m256i; 8] = std::array::from_fn(|_| _mm256_setzero_si256());
-        for h in 0..2 {
-            let ql = blk.ql.as_ptr().add(h * 64);
-            let qh = blk.qh.as_ptr().add(h * 32);
-            let ql0 = _mm256_loadu_si256(ql.cast());
-            let ql1 = _mm256_loadu_si256(ql.add(32).cast());
-            let qhv = _mm256_loadu_si256(qh.cast());
-            let u1 = _mm256_or_si256(
-                _mm256_and_si256(ql0, mask0f),
-                _mm256_slli_epi16::<4>(_mm256_and_si256(qhv, mask03)),
-            );
-            let u2 = _mm256_or_si256(
-                _mm256_and_si256(ql1, mask0f),
-                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qhv), mask03)),
-            );
-            let u3 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask0f),
-                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qhv), mask03)),
-            );
-            let u4 = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask0f),
-                _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qhv), mask03)),
-            );
-            macro_rules! make_sc {
-                ($lo:expr, $hi:expr) => {{
-                    let lo128 = _mm_set1_epi16(($lo) as i16);
-                    let hi128 = _mm_set1_epi16(($hi) as i16);
-                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo128), hi128)
-                }};
-            }
-            let sc = &blk.scales[8 * h..8 * h + 8];
-            let sc1 = make_sc!(sc[0], sc[1]);
-            let sc2 = make_sc!(sc[2], sc[3]);
-            let sc3 = make_sc!(sc[4], sc[5]);
-            let sc4 = make_sc!(sc[6], sc[7]);
-            for t in 0..8 {
-                let q8 = xg[t * nb + b].qs.as_ptr().add(128 * h);
-                let p1 = _mm256_maddubs_epi16(u1, _mm256_loadu_si256(q8 as *const __m256i));
-                let p2 = _mm256_maddubs_epi16(u2, _mm256_loadu_si256(q8.add(32) as *const __m256i));
-                let p3 = _mm256_maddubs_epi16(u3, _mm256_loadu_si256(q8.add(64) as *const __m256i));
-                let p4 = _mm256_maddubs_epi16(u4, _mm256_loadu_si256(q8.add(96) as *const __m256i));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p1, sc1));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p2, sc2));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p3, sc3));
-                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p4, sc4));
-            }
-        }
-        let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(blk.scales.as_ptr().cast()));
-        for t in 0..8 {
-            let x = &xg[t * nb + b];
-            let bsum16 = _mm256_loadu_si256(x.bsums.as_ptr().cast());
-            let corr32 = _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc16, bsum16));
-            let sumi = _mm256_sub_epi32(acc[t], corr32);
-            total[t] += dw * x.d * hsum256_epi32(sumi) as f32;
-        }
-    }
-    *out = total;
-}
-
-/// Portable dispatcher: one repacked row against an eight-token group.
-pub fn gemm_repacked_row8(w: &RepackedWeights, row: usize, xg: &[BlockQ8_K], nb: usize, out: &mut [f32; 8]) {
+    assert_eq!(nb, w.nb());
+    assert!(xg.len() / 8 >= nb);
     #[cfg(target_arch = "x86_64")]
     if has_avx2_fma_f16c() {
         unsafe {
-            match &w.blocks {
-                RepackedBlocks::Q4K(blocks) => {
-                    gemm_q4_k_repacked_row8_avx2(blocks, row, xg, nb, out)
-                }
-                RepackedBlocks::Q6K(blocks) => {
-                    gemm_q6_k_repacked_row8_avx2(blocks, row, xg, nb, out)
-                }
+            if w.dtype == DType::Q6_K {
+                gemm_repacked_row8_avx2::<true>(&w.tiles, row, xg, nb, out)
+            } else {
+                gemm_repacked_row8_avx2::<false>(&w.tiles, row, xg, nb, out)
             }
         }
         return;
     }
-    let tile = row / REPACK_TILE_ROWS;
-    let lane = row % REPACK_TILE_ROWS;
     for (t, value) in out.iter_mut().enumerate() {
-        *value = w.vec_dot_row_scalar(tile, lane, &xg[t * nb..(t + 1) * nb], nb);
+        *value = w.vec_dot_row(row, &xg[t * nb..][..nb]);
     }
-}
-
-/// Q4_K prefill microkernel over repacked tiles for the int8 panel path
-/// (batch >= 32). Builds the same `UnpackedQ4` registers the raw packed
-/// kernel derives per call, but with the scale/min decoding already done.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn unpack_q4_repacked(blk: &RepackedQ4Block, out: &mut UnpackedQ4) {
-    let dm = _mm_cvtph_ps(_mm_cvtsi32_si128(read_u32_le_unchecked(blk as *const _ as *const u8) as i32));
-    out.d = _mm_cvtss_f32(dm);
-    out.m = -_mm_cvtss_f32(_mm_shuffle_ps::<0x55>(dm, dm));
-    let mask = _mm256_set1_epi8(15);
-    for group in 0..4 {
-        let packed = _mm256_loadu_si256(blk.quants.as_ptr().add(32 * group).cast());
-        let lo = _mm256_and_si256(packed, mask);
-        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask);
-        _mm256_storeu_si256(out.quants.as_mut_ptr().add(group * 16).cast(), lo);
-        _mm256_storeu_si256(out.quants.as_mut_ptr().add(group * 16 + 8).cast(), hi);
-    }
-    let sm = _mm256_cvtepu8_epi16(_mm_loadu_si128(blk.scales.as_ptr().cast()));
-    _mm_storeu_si128(out.scales.as_mut_ptr().cast(), _mm256_castsi256_si128(sm));
-    _mm_storeu_si128(out.mins.as_mut_ptr().cast(), _mm256_extracti128_si256::<1>(sm));
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(crate) unsafe fn gemm_q4_k_repacked_packed_avx2(
-    blocks: &[RepackedQ4Block],
+    blocks: &[RepackedTile],
     first_row: usize,
     rows: usize,
     x: &[Q8PanelBlock],
@@ -3571,84 +3261,60 @@ pub(crate) unsafe fn gemm_q4_k_repacked_packed_avx2(
         d: 0.0,
         m: 0.0,
     });
-    let first_tile = first_row / REPACK_TILE_ROWS;
-    for k in 0..nb {
-        for (group, dest) in out[..rows].chunks_mut(4).enumerate() {
-            let tile = first_tile + group;
-            for r in 0..dest.len() {
-                unpack_q4_repacked(
-                    &blocks[(tile * nb + k) * REPACK_TILE_ROWS + r],
-                    &mut w[r],
+    for (group, dest) in out[..rows].chunks_mut(4).enumerate() {
+        for k in 0..nb {
+            let tile = &blocks[(first_row / 4 + group) * nb + k];
+            for r in 0..4 {
+                let sm = _mm256_cvtepi8_epi16(_mm_load_si128(tile.scales[r].as_ptr().cast()));
+                _mm_storeu_si128(w[r].scales.as_mut_ptr().cast(), _mm256_castsi256_si128(sm));
+                _mm_storeu_si128(
+                    w[r].mins.as_mut_ptr().cast(),
+                    _mm256_extracti128_si256::<1>(sm),
                 );
+                w[r].d = f16_to_f32_fast(tile.d[r]);
+                w[r].m = -f16_to_f32_fast(tile.dmin[r]);
+                for g in 0..8 {
+                    let q = _mm256_load_si256(tile.qs[g][r].as_ptr().cast());
+                    _mm256_storeu_si256(w[r].quants.as_mut_ptr().add(8 * g).cast(), q);
+                }
             }
-            for (tile, panel) in x.chunks_exact(nb).enumerate() {
-                dot_panel_4x8(&w, &panel[k], dest, tile * 8);
+            for (t, panel) in x.chunks_exact(nb).enumerate() {
+                dot_panel_4x8(&w, &panel[k], dest, t * 8);
             }
         }
     }
 }
 
-/// F32-panel dequant of one repacked Q4_K block; identical output values to
-/// `dequant_panel_q4` with the scale/min bit unpacking precomputed.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn dequant_panel_q4_repacked(blk: &RepackedQ4Block, out: *mut f32) {
-    let dm = _mm_cvtph_ps(_mm_cvtsi32_si128(read_u32_le_unchecked(blk as *const _ as *const u8) as i32));
-    let d = _mm_cvtss_f32(dm);
-    let m = -_mm_cvtss_f32(_mm_shuffle_ps::<0x55>(dm, dm));
-    let mask = _mm256_set1_epi8(15);
-    for group in 0..4 {
-        let packed = _mm256_loadu_si256(blk.quants.as_ptr().add(32 * group).cast());
-        let lo = _mm256_and_si256(packed, mask);
-        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), mask);
-        for (i, qs) in [lo, hi].into_iter().enumerate() {
-            let j = group * 2 + i;
-            let scale = _mm256_set1_ps(d * blk.scales[j] as f32);
-            let offset = _mm256_set1_ps(m * blk.mins[j] as f32);
-            dequant_k_group::<false>(_mm256_castsi256_si128(qs), scale, offset, out.add(j * 32));
-            dequant_k_group::<false>(
-                _mm256_extracti128_si256::<1>(qs),
-                scale,
-                offset,
-                out.add(j * 32 + 16),
-            );
+unsafe fn dequant_panel_repacked<const Q6: bool>(tile: &RepackedTile, r: usize, out: *mut f32) {
+    let d = f16_to_f32_fast(tile.d[r]);
+    let m = -f16_to_f32_fast(tile.dmin[r]);
+    let sc = &tile.scales[r];
+    for g in 0..8 {
+        let mut qs = _mm256_load_si256(tile.qs[g][r].as_ptr().cast());
+        if Q6 {
+            qs = _mm256_sub_epi8(qs, _mm256_set1_epi8(32));
         }
-    }
-}
-
-/// F32-panel dequant of one repacked Q6_K block; identical output values to
-/// `dequant_panel_q6` with the scales already in clean lanes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-#[inline]
-unsafe fn dequant_panel_q6_repacked(blk: &RepackedQ6Block, out: *mut f32) {
-    let d = f16_to_f32_fast(blk.d);
-    let zero = _mm256_setzero_ps();
-    for h in 0..2 {
-        let lo0 = _mm256_loadu_si256(blk.ql.as_ptr().add(h * 64).cast());
-        let lo1 = _mm256_loadu_si256(blk.ql.as_ptr().add(h * 64 + 32).cast());
-        let hi = _mm256_loadu_si256(blk.qh.as_ptr().add(h * 32).cast());
-        let qs = [
-            unpack_q6::<0>(lo0, hi),
-            unpack_q6::<1>(lo1, hi),
-            unpack_q6::<2>(lo0, hi),
-            unpack_q6::<3>(lo1, hi),
-        ];
-        for (i, qs) in qs.into_iter().enumerate() {
-            let qs = _mm256_sub_epi8(qs, _mm256_set1_epi8(32));
-            let group = h * 8 + i * 2;
-            let scales = blk.scales.as_ptr().add(group);
-            let s0 = _mm256_set1_ps(d * *scales as f32);
-            let s1 = _mm256_set1_ps(d * *scales.add(1) as f32);
-            dequant_k_group::<true>(_mm256_castsi256_si128(qs), s0, zero, out.add(group * 16));
-            dequant_k_group::<true>(
-                _mm256_extracti128_si256::<1>(qs),
-                s1,
-                zero,
-                out.add((group + 1) * 16),
-            );
-        }
+        let offset = if Q6 {
+            _mm256_setzero_ps()
+        } else {
+            _mm256_set1_ps(m * sc[g + 8] as f32)
+        };
+        let s0 = _mm256_set1_ps(d * sc[if Q6 { 2 * g } else { g }] as f32);
+        let s1 = if Q6 {
+            _mm256_set1_ps(d * sc[2 * g + 1] as f32)
+        } else {
+            s0
+        };
+        dequant_k_group::<Q6>(_mm256_castsi256_si128(qs), s0, offset, out.add(g * 32));
+        dequant_k_group::<Q6>(
+            _mm256_extracti128_si256::<1>(qs),
+            s1,
+            offset,
+            out.add(g * 32 + 16),
+        );
     }
 }
 
@@ -3669,7 +3335,13 @@ pub(crate) unsafe fn gemm_panel_repacked_avx2(
     let row_tiles = rows.div_ceil(6);
     for k in (0..cols).step_by(256) {
         let width = (cols - k).min(256);
-        for (group, dest) in out.as_chunks_mut::<6>().0.iter_mut().take(row_tiles).enumerate() {
+        for (group, dest) in out
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .take(row_tiles)
+            .enumerate()
+        {
             let first = first_row + group * 6;
             for (r, row) in decoded.iter_mut().enumerate() {
                 if first + r >= first_row + rows {
@@ -3678,15 +3350,12 @@ pub(crate) unsafe fn gemm_panel_repacked_avx2(
                 }
                 let rowi = first + r;
                 let kb = k / 256;
-                let unit = (rowi / REPACK_TILE_ROWS * nb + kb) * REPACK_TILE_ROWS
-                    + rowi % REPACK_TILE_ROWS;
-                match &w.blocks {
-                    RepackedBlocks::Q4K(blocks) => {
-                        dequant_panel_q4_repacked(&blocks[unit], row.as_mut_ptr())
-                    }
-                    RepackedBlocks::Q6K(blocks) => {
-                        dequant_panel_q6_repacked(&blocks[unit], row.as_mut_ptr())
-                    }
+                let tile = &w.tiles[rowi / REPACK_TILE_ROWS * nb + kb];
+                let lane = rowi % REPACK_TILE_ROWS;
+                if w.dtype == DType::Q6_K {
+                    dequant_panel_repacked::<true>(tile, lane, row.as_mut_ptr());
+                } else {
+                    dequant_panel_repacked::<false>(tile, lane, row.as_mut_ptr());
                 }
             }
             for (tile, x) in panel.chunks_exact(cols).enumerate() {
@@ -3943,6 +3612,20 @@ mod kernel_tests {
     }
 
     #[test]
+    fn repacked_rejects_invalid_layout_before_parallel_writes() {
+        let pool = crate::thread_pool::ThreadPool::new(2);
+        let data = [0; 4 * Q4_K_BLOCK_BYTES];
+        for (rows, cols, stride) in [
+            (4, 255, 144),
+            (4, 512, 144),
+            (5, 256, 144),
+            (usize::MAX, 256, 144),
+        ] {
+            assert!(try_repack_weights(DType::Q4_K, &data, rows, cols, stride, &pool).is_none());
+        }
+    }
+
+    #[test]
     fn repacked_blocks_preserve_every_raw_byte() {
         let nb = 3;
         let mut rng = Lcg(2024);
@@ -3958,19 +3641,30 @@ mod kernel_tests {
             &pool,
         );
         let blocks = packed.q4().unwrap();
-        assert_eq!(blocks.len(), 2 * nb * REPACK_TILE_ROWS);
-        for row in 0..5 {
-            for k in 0..nb {
-                let base = k * Q4_K_BLOCK_BYTES;
-                let blk = &blocks[(row / REPACK_TILE_ROWS * nb + k) * REPACK_TILE_ROWS + row % REPACK_TILE_ROWS];
-                assert_eq!(blk.d, u16::from_le_bytes([q4[row][base], q4[row][base + 1]]));
-                assert_eq!(blk.dmin, u16::from_le_bytes([q4[row][base + 2], q4[row][base + 3]]));
-                for j in 0..8 {
-                    let (sc, min) = get_scale_min_k4(j, &q4[row][base + 4..base + 16]);
-                    assert_eq!(blk.scales[j], sc, "q4 scale {j}");
-                    assert_eq!(blk.mins[j], min, "q4 min {j}");
+        assert_eq!(blocks.len(), 2 * nb);
+        for (i, block) in blocks.iter().enumerate() {
+            assert_eq!(block as *const _ as usize % 64, 0);
+            for r in 0..4 {
+                let row = i / nb * 4 + r;
+                if row >= 5 {
+                    assert_eq!(block.d[r], 0);
+                    continue;
                 }
-                assert_eq!(blk.quants, &q4[row][base + 16..base + 144]);
+                let raw = &q4[row][i % nb * Q4_K_BLOCK_BYTES..];
+                assert_eq!(block.d[r], read_u16_le(raw, 0));
+                assert_eq!(block.dmin[r], read_u16_le(raw, 2));
+                for g in 0..8 {
+                    let (sc, min) = get_scale_min_k4(g, &raw[4..16]);
+                    assert_eq!(block.scales[r][g], sc as i8);
+                    assert_eq!(block.scales[r][g + 8], min as i8);
+                }
+                for j in 0..128 {
+                    let g = j / 32 * 2;
+                    assert_eq!(
+                        block.qs[g][r][j % 32] | (block.qs[g + 1][r][j % 32] << 4),
+                        raw[16 + j]
+                    );
+                }
             }
         }
 
@@ -3985,16 +3679,32 @@ mod kernel_tests {
             &pool,
         );
         let blocks = packed.q6().unwrap();
-        for row in 0..5 {
-            for k in 0..nb {
-                let base = k * Q6_K_BLOCK_BYTES;
-                let blk = &blocks[(row / REPACK_TILE_ROWS * nb + k) * REPACK_TILE_ROWS + row % REPACK_TILE_ROWS];
-                assert_eq!(blk.d, u16::from_le_bytes([q6[row][base + 208], q6[row][base + 209]]));
-                for j in 0..16 {
-                    assert_eq!(blk.scales[j], q6[row][base + 192 + j] as i8, "q6 scale {j}");
+        for (i, block) in blocks.iter().enumerate() {
+            assert_eq!(block as *const _ as usize % 64, 0);
+            for r in 0..4 {
+                let row = i / nb * 4 + r;
+                if row >= 5 {
+                    continue;
                 }
-                assert_eq!(blk.ql, &q6[row][base..base + 128]);
-                assert_eq!(blk.qh, &q6[row][base + 128..base + 192]);
+                let raw = &q6[row][i % nb * Q6_K_BLOCK_BYTES..];
+                assert_eq!(block.d[r], read_u16_le(raw, 208));
+                for j in 0..16 {
+                    assert_eq!(block.scales[r][j], raw[192 + j] as i8);
+                }
+                for h in 0..2 {
+                    for j in 0..32 {
+                        let q = |g: usize| block.qs[4 * h + g][r][j];
+                        assert_eq!((q(0) & 15) | (q(2) << 4), raw[64 * h + j]);
+                        assert_eq!((q(1) & 15) | (q(3) << 4), raw[64 * h + 32 + j]);
+                        assert_eq!(
+                            (q(0) >> 4)
+                                | ((q(1) >> 4) << 2)
+                                | ((q(2) >> 4) << 4)
+                                | ((q(3) >> 4) << 6),
+                            raw[128 + 32 * h + j]
+                        );
+                    }
+                }
             }
         }
     }
@@ -4008,12 +3718,19 @@ mod kernel_tests {
         let pool = crate::thread_pool::ThreadPool::new(2);
         // Bit-identical comparison is only guaranteed while the raw dispatch
         // and the repacked kernel use the same SIMD backend.
-        let exact = !has_avx512_vnni();
+        let exact = avx2_runtime_present();
 
         let rows = 5usize;
         let q4 = random_q4_k_rows(&mut rng, rows, nb);
         let data = concat_rows(&q4, nb * Q4_K_BLOCK_BYTES);
-        let packed = repack_weights(DType::Q4_K, &data, rows, nb * 256, nb * Q4_K_BLOCK_BYTES, &pool);
+        let packed = repack_weights(
+            DType::Q4_K,
+            &data,
+            rows,
+            nb * 256,
+            nb * Q4_K_BLOCK_BYTES,
+            &pool,
+        );
         let mut tile_out = [0.0f32; REPACK_TILE_ROWS];
         for tile in 0..rows.div_ceil(REPACK_TILE_ROWS) {
             packed.vec_dot_tile(tile, &xq, &mut tile_out);
@@ -4024,6 +3741,10 @@ mod kernel_tests {
                 }
                 let raw = vec_dot_q4_k_q8_k(&q4[row], &xq, nb);
                 let reference = vec_dot_q4_k_q8_k_scalar(&q4[row], &xq, nb);
+                assert_eq!(
+                    vec_dot_q4_k_repacked_scalar(packed.q4().unwrap(), tile, lane, &xq, nb),
+                    reference
+                );
                 close(tile_out[lane], reference, "q4 tile scalar");
                 close(packed.vec_dot_row(row, &xq), reference, "q4 row scalar");
                 if exact {
@@ -4035,7 +3756,14 @@ mod kernel_tests {
 
         let q6 = random_q6_k_rows(&mut rng, rows, nb);
         let data = concat_rows(&q6, nb * Q6_K_BLOCK_BYTES);
-        let packed = repack_weights(DType::Q6_K, &data, rows, nb * 256, nb * Q6_K_BLOCK_BYTES, &pool);
+        let packed = repack_weights(
+            DType::Q6_K,
+            &data,
+            rows,
+            nb * 256,
+            nb * Q6_K_BLOCK_BYTES,
+            &pool,
+        );
         for tile in 0..rows.div_ceil(REPACK_TILE_ROWS) {
             packed.vec_dot_tile(tile, &xq, &mut tile_out);
             for lane in 0..REPACK_TILE_ROWS {
@@ -4044,6 +3772,10 @@ mod kernel_tests {
                     continue;
                 }
                 let reference = vec_dot_q6_k_q8_k_scalar(&q6[row], &xq, nb);
+                assert_eq!(
+                    vec_dot_q6_k_repacked_scalar(packed.q6().unwrap(), tile, lane, &xq, nb),
+                    reference
+                );
                 close(tile_out[lane], reference, "q6 tile scalar");
                 close(packed.vec_dot_row(row, &xq), reference, "q6 row scalar");
                 if exact {
@@ -4066,12 +3798,19 @@ mod kernel_tests {
             tokens.extend(quantize_act_q8_k(&x));
         }
         let pool = crate::thread_pool::ThreadPool::new(2);
-        let exact = !has_avx512_vnni();
+        let exact = avx2_runtime_present();
 
         let rows = 6usize;
         let q4 = random_q4_k_rows(&mut rng, rows, nb);
         let data = concat_rows(&q4, nb * Q4_K_BLOCK_BYTES);
-        let packed = repack_weights(DType::Q4_K, &data, rows, nb * 256, nb * Q4_K_BLOCK_BYTES, &pool);
+        let packed = repack_weights(
+            DType::Q4_K,
+            &data,
+            rows,
+            nb * 256,
+            nb * Q4_K_BLOCK_BYTES,
+            &pool,
+        );
         for row in 0..rows {
             let mut got = [f32::NAN; 8];
             gemm_repacked_row8(&packed, row, &tokens, nb, &mut got);
@@ -4087,7 +3826,14 @@ mod kernel_tests {
 
         let q6 = random_q6_k_rows(&mut rng, rows, nb);
         let data = concat_rows(&q6, nb * Q6_K_BLOCK_BYTES);
-        let packed = repack_weights(DType::Q6_K, &data, rows, nb * 256, nb * Q6_K_BLOCK_BYTES, &pool);
+        let packed = repack_weights(
+            DType::Q6_K,
+            &data,
+            rows,
+            nb * 256,
+            nb * Q6_K_BLOCK_BYTES,
+            &pool,
+        );
         for row in 0..rows {
             let mut got = [f32::NAN; 8];
             gemm_repacked_row8(&packed, row, &tokens, nb, &mut got);
