@@ -1,0 +1,6 @@
+/target/
+/.tmp/
+/.workbackup/
+*.gguf
+.DS_Store
+Thumbs.db

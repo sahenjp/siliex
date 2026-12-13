@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vortex Playground</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; color: #ebf0ff; background: #0b101c; }
+    * { box-sizing: border-box; }
+    body { min-height: 100vh; margin: 0; background: radial-gradient(ellipse at 12% 0%, #242347, transparent 55%), radial-gradient(ellipse at 100% 35%, #103941, transparent 52%); }
+    main { max-width: 58rem; margin: auto; padding: clamp(1rem, 5vw, 3.5rem); }
+    h1 { font-size: clamp(2rem, 6vw, 3rem); letter-spacing: -.045em; margin: 0 0 1.25rem; }
+    h2 { font-size: 1rem; margin: 0; }
+    .glass { background: #151c2cbe; border: 1px solid #36435a; border-radius: 1rem; padding: clamp(.9rem, 3vw, 1.5rem); backdrop-filter: blur(16px); box-shadow: 0 14px 50px #05071049; }
+    nav, .controls, .metrics { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+    nav { margin: 1.4rem 0 .75rem; }
+    button, textarea, select, input { font: inherit; color: inherit; accent-color: #74ecd0; }
+    button, textarea, select, input[type="number"] { background: #101726; border: 1px solid #465675; border-radius: .55rem; padding: .58rem .8rem; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: .55; }
+    button[aria-selected="true"] { background: #293353; border-color: #8b9bd9; }
+    button[type="submit"] { background: #74ecd0; color: #082c26; border-color: #74ecd0; font-weight: 650; }
+    :focus-visible { outline: 2px solid #b8aeff; outline-offset: 3px; }
+    label { display: grid; gap: .35rem; }
+    .toggle { display: flex; align-items: center; padding: .58rem 0; }
+    textarea { min-height: 7rem; width: 100%; resize: vertical; }
+    input[type="number"] { width: 7rem; }
+    .controls { margin-top: .9rem; }
+    .metrics, #chat-stats { color: #c2cee6; font-size: .875rem; margin: .55rem 0 0; font-variant-numeric: tabular-nums; }
+    .bar { display: flex; overflow: hidden; border-radius: .5rem; height: .65rem; background: #354259; margin-top: .65rem; }
+    .llm { background: #a89cff; }
+    .image { background: #74ecd0; }
+    .free { background: #8195b6; }
+    .legend { display: inline-block; width: .65rem; height: .65rem; border-radius: 50%; margin-right: .35rem; }
+    pre, #image-report { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; background: #101726; padding: 1rem; border-radius: .55rem; margin: 1rem 0 0; }
+    #image-report strong { color: #9df1dc; }
+    #image-details { margin: .5rem 0 0; color: #c2cee6; }
+    img { display: block; max-width: 100%; height: auto; margin-top: 1rem; border-radius: .55rem; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Vortex Playground</h1>
+  <section class="glass" aria-labelledby="gpu-title">
+    <h2 id="gpu-title">Live GPU telemetry</h2>
+    <div class="bar" aria-hidden="true">
+      <span class="llm" id="bar-llm"></span><span class="image" id="bar-image"></span><span class="free" id="bar-free"></span>
+    </div>
+    <div class="metrics">
+      <span><i class="legend llm"></i><span id="vram-llm">LLM</span></span>
+      <span><i class="legend image"></i><span id="vram-image">Image</span></span>
+      <span><i class="legend free"></i><span id="vram-free">Free</span></span>
+      <span id="vram-total"></span>
+    </div>
+    <div class="metrics" id="gpu-stats">Loading GPU status…</div>
+  </section>
+  <nav role="tablist" aria-label="Playground">
+    <button id="tab-chat" role="tab" aria-controls="chat" aria-selected="true">Chat</button>
+    <button id="tab-image" role="tab" aria-controls="image" aria-selected="false" tabindex="-1">Image Generation</button>
+  </nav>
+  <section class="glass" id="chat" role="tabpanel" aria-labelledby="tab-chat">
+    <form id="chat-form">
+      <label>Message <textarea id="chat-prompt" required></textarea></label>
+      <div class="controls">
+        <label>Temperature <input id="chat-temperature" type="number" min="0" step=".05" value=".7" required></label>
+        <label>Max tokens <input id="chat-tokens" type="number" min="1" step="1" value="256" required></label>
+        <label class="toggle"><input type="checkbox" id="chat-json"> JSON mode</label>
+        <button type="submit">Send</button>
+      </div>
+    </form>
+    <p id="chat-stats" hidden></p>
+    <pre id="chat-output" aria-live="polite" hidden></pre>
+  </section>
+  <section class="glass" id="image" role="tabpanel" aria-labelledby="tab-image" hidden>
+    <form id="image-form">
+      <label>Prompt <textarea id="image-prompt" required></textarea></label>
+      <div class="controls">
+        <label>Model <select id="image-model"><option value="auto">Auto</option></select></label>
+        <label>Resolution <select id="image-size"><option>512x512</option><option>768x768</option><option>1024x1024</option></select></label>
+        <button type="button" id="image-switch" disabled>Switch Model</button>
+        <button type="submit" id="image-generate">Generate image</button>
+      </div>
+    </form>
+    <div id="image-report" role="status" hidden>
+      <strong id="image-summary"></strong><p id="image-details" hidden></p>
+    </div>
+    <img id="image-output" alt="" hidden>
+  </section>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const chatOutput = byId('chat-output');
+  const chatStats = byId('chat-stats');
+  const imageModel = byId('image-model');
+  const imageSwitch = byId('image-switch');
+  const imageGenerate = byId('image-generate');
+  const imageOutput = byId('image-output');
+  let imageBusy = false;
+
+  function selectTab(tab) {
+    for (const item of tabs) {
+      const selected = item === tab;
+      item.setAttribute('aria-selected', selected);
+      item.tabIndex = selected ? 0 : -1;
+      byId(item.getAttribute('aria-controls')).hidden = !selected;
+    }
+  }
+
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => selectTab(tab));
+    tab.addEventListener('keydown', event => {
+      const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const target = tabs[(next + tabs.length) % tabs.length];
+      selectTab(target);
+      target.focus();
+    });
+  });
+
+  function post(path, data) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+  }
+
+  async function readJson(response) {
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.message || response.statusText);
+    return data;
+  }
+
+  async function streamChat(onChunk) {
+    const response = await post('/v1/chat/completions', {
+      messages: [{ role: 'user', content: byId('chat-prompt').value }],
+      stream: true,
+      max_tokens: byId('chat-tokens').valueAsNumber,
+      temperature: byId('chat-temperature').valueAsNumber,
+      response_format: { type: byId('chat-json').checked ? 'json_object' : 'text' },
+    });
+    if (!response.ok) await readJson(response);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('The chat stream ended before completion.');
+        pending += decoder.decode(value, { stream: true });
+        let end;
+        while ((end = pending.indexOf('\n\n')) >= 0) {
+          const event = pending.slice(0, end);
+          pending = pending.slice(end + 2);
+          if (!event.startsWith('data: ')) continue;
+          if (event === 'data: [DONE]') return;
+          const data = JSON.parse(event.slice(6));
+          if (data.error) throw new Error(data.error.message);
+          onChunk(data);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  byId('chat-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.submitter;
+    button.disabled = true;
+    chatOutput.hidden = chatStats.hidden = false;
+    chatOutput.textContent = 'Waiting for response…';
+    const start = performance.now();
+    let firstToken;
+    let firstCount = 0;
+    let tokens = 0;
+    function updateStats() {
+      const elapsed = performance.now() - start;
+      const rate = (tokens - firstCount) * 1000 / Math.max(1, elapsed - (firstToken ?? elapsed));
+      chatStats.textContent = firstToken === undefined
+        ? `Waiting · ${(elapsed / 1000).toFixed(2)} s`
+        : `${rate.toFixed(1)} tok/s · First token ${Math.round(firstToken)} ms · Elapsed ${(elapsed / 1000).toFixed(2)} s`;
+    }
+    updateStats();
+    const timer = setInterval(updateStats, 100);
+    try {
+      await streamChat(chunk => {
+        const text = chunk.choices?.[0]?.delta?.content;
+        tokens = chunk.vortex_completion_tokens ?? tokens;
+        if (text) {
+          if (firstToken === undefined) {
+            firstToken = performance.now() - start;
+            firstCount = tokens;
+            chatOutput.textContent = '';
+          }
+          chatOutput.textContent += text;
+        }
+        updateStats();
+      });
+      if (firstToken === undefined) chatOutput.textContent = 'No text was generated.';
+    } catch (error) {
+      chatOutput.textContent = error.message;
+    } finally {
+      clearInterval(timer);
+      button.disabled = false;
+    }
+  });
+
+  function showImageReport(summary, details = []) {
+    byId('image-report').hidden = false;
+    byId('image-summary').textContent = summary;
+    byId('image-details').hidden = details.length === 0;
+    byId('image-details').textContent = details.join('\n');
+  }
+
+  function syncImageControls() {
+    imageSwitch.disabled = imageBusy || imageModel.value === 'auto';
+    imageGenerate.disabled = imageModel.disabled = imageBusy;
+  }
+
+  async function loadImageModels() {
+    const { data } = await readJson(await fetch('/v1/images/models'));
+    const selected = imageModel.value;
+    imageModel.replaceChildren(new Option('Auto', 'auto'));
+    for (const model of data) {
+      imageModel.add(new Option(model.id + (model.active ? ' (active)' : ''), model.id));
+    }
+    if ([...imageModel.options].some(option => option.value === selected)) imageModel.value = selected;
+    syncImageControls();
+  }
+
+  async function imageAction(message, action) {
+    if (imageBusy) return;
+    imageBusy = true;
+    syncImageControls();
+    showImageReport(message);
+    try {
+      await action();
+      await loadImageModels();
+    } catch (error) {
+      showImageReport(error.message);
+    } finally {
+      imageBusy = false;
+      syncImageControls();
+    }
+  }
+
+  imageModel.addEventListener('change', syncImageControls);
+  imageSwitch.addEventListener('click', () => imageAction('Switching model…', async () => {
+    const report = await readJson(await post('/v1/images/models/select', { model: imageModel.value }));
+    showImageReport(report.summary, [report.reason, `Switch ${report.switch_ms} ms`]);
+  }));
+
+  byId('image-form').addEventListener('submit', event => {
+    event.preventDefault();
+    imageAction('Generating image…', async () => {
+      imageOutput.hidden = true;
+      const prompt = byId('image-prompt').value;
+      const result = await readJson(await post('/v1/images/generations', {
+        model: imageModel.value,
+        size: byId('image-size').value,
+        prompt,
+      }));
+      const report = result.vortex_report;
+      imageOutput.src = 'data:image/png;base64,' + result.data[0].b64_json;
+      imageOutput.alt = 'Generated image for ' + prompt;
+      imageOutput.hidden = false;
+      showImageReport(report.summary, [
+        report.switch_reason,
+        `Generation ${report.gen_ms} ms · Queue ${report.queue_ms} ms`,
+        report.warning,
+      ].filter(Boolean));
+    });
+  });
+
+  async function refreshStatus() {
+    try {
+      const { vram, llm, co_residency } = await readJson(await fetch('/v1/gpu/status'));
+      for (const [id, label, amount] of [
+        ['llm', 'LLM', vram.llm_used_mb],
+        ['image', 'Image', vram.image_used_mb],
+        ['free', 'Free', vram.free_mb],
+      ]) {
+        byId('bar-' + id).style.width = (100 * amount / vram.total_mb) + '%';
+        byId('vram-' + id).textContent = `${label} ${amount} MiB`;
+      }
+      byId('vram-total').textContent = `${vram.total_mb} MiB budget · ${vram.safety_headroom_mb} MiB headroom`;
+      const ratio = llm.photon_live_kv_compression_ratio;
+      byId('gpu-stats').textContent = [
+        `LLM slots ${llm.active_slots} active, ${llm.queued} queued`,
+        `MoE hits ${(100 * llm.moe_hit_rate).toFixed(1)}%`,
+        `PHOTON KV ${ratio > 0 ? ratio.toFixed(2) + '×' : 'inactive'}`,
+        `Image model ${co_residency.active_image_model ?? 'none'}`,
+      ].join(' · ');
+    } catch (error) {
+      byId('gpu-stats').textContent = 'GPU status unavailable: ' + error.message;
+    } finally {
+      setTimeout(refreshStatus, 1500);
+    }
+  }
+
+  loadImageModels().catch(error => showImageReport(error.message));
+  refreshStatus();
+</script>
+</body>
+</html>
