@@ -373,11 +373,11 @@ impl LayerWeights {
             CudaBackend::supports_dtype
         };
         self.moe.is_none()
-            && (gpt2 && !opencl || self.attn_norm_bias.is_empty()
+            && (gpt2 || self.attn_norm_bias.is_empty()
                 && self.ffn_norm_bias.is_empty()
                 && self.bo.is_empty()
                 && self.ffn_down_bias.is_empty())
-            && (!opencl || self.ffn_gate.is_some())
+            && (!opencl || gpt2 || self.ffn_gate.is_some())
             && self.matrices().all(|w| supports_dtype(w.dtype()))
     }
 }
@@ -937,6 +937,7 @@ impl From<bool> for CudaBatchLogits {
 #[derive(Default)]
 struct OpenClResidentLayer {
     attn_norm: usize,
+    attn_norm_bias: usize,
     wqkv: usize,
     wqkv_bias: usize,
     q_norm: usize,
@@ -948,11 +949,14 @@ struct OpenClResidentLayer {
     bk: usize,
     bv: usize,
     wo: usize,
+    wo_bias: usize,
     ffn_norm: usize,
+    ffn_norm_bias: usize,
     ffn_gate: usize,
     ffn_up: usize,
     ffn_up_bias: usize,
     ffn_down: usize,
+    ffn_down_bias: usize,
 }
 
 struct OpenClResidentState {
@@ -977,8 +981,10 @@ struct OpenClResidentState {
     rope_cos: usize,
     rope_sin: usize,
     output_norm: usize,
+    output_norm_bias: usize,
     output_w: usize,
     tok_embd: usize,
+    pos_embd: usize,
     layers: Vec<OpenClResidentLayer>,
 }
 
@@ -2212,7 +2218,7 @@ impl Transformer {
         if cfg.arch.is_gpt2() {
             let n = cfg.n_embd;
             let bias = |b: &[f32], len| b.is_empty() || b.len() == len;
-            return !opencl && n > 0 && n.is_multiple_of(32) && cfg.n_ff.is_multiple_of(32)
+            return n > 0 && n.is_multiple_of(32) && cfg.n_ff.is_multiple_of(32)
                 && cfg.n_head == cfg.n_head_kv && cfg.n_head * cfg.head_dim == n
                 && (1..=128).contains(&cfg.head_dim)
                 && self.output_bias.is_empty() && self.output_norm.len() == n
@@ -4376,33 +4382,55 @@ impl Transformer {
             } else {
                 0
             },
+            output_norm_bias: if full && self.config.arch.is_gpt2() {
+                ocl.upload_f32_vec(&self.output_norm_bias)?
+            } else {
+                0
+            },
             output_w: if full {
                 ocl.get_or_upload_weight(&self.output)?
             } else {
                 0
             },
             tok_embd: 0,
+            pos_embd: 0,
             layers: Vec::with_capacity(plan.layers),
         };
         if device_embedding {
             res.tok_embd = ocl.get_or_upload_weight(&self.tok_embd)?;
+            if let Some(position) = &self.pos_embd {
+                res.pos_embd = if position.dtype() == DType::F32 {
+                    ocl.get_or_upload_weight(position)?
+                } else {
+                    let mut table = vec![0.0; max_seq.min(position.rows()) * position.cols()];
+                    for (pos, row) in table.chunks_exact_mut(position.cols()).enumerate() {
+                        lookup_row(position, pos, row).ok()?;
+                    }
+                    ocl.upload_f32_vec(&table)?
+                };
+            }
         }
         for lw in &self.layers[..plan.layers] {
-            let gate = lw.ffn_gate.as_ref()?;
-            let pair = if lw.ffn_up_bias.is_empty() {
-                ocl.upload_weight_pair(gate, &lw.ffn_up)
-            } else {
-                None
-            };
+            let gate = lw.ffn_gate.as_ref();
+            let pair = gate.filter(|_| lw.ffn_up_bias.is_empty())
+                .and_then(|gate| ocl.upload_weight_pair(gate, &lw.ffn_up));
             let (ffn_gate, ffn_up) = match pair {
                 Some(packed) => (packed, 0),
-                None => (
-                    ocl.get_or_upload_weight(gate)?,
-                    ocl.get_or_upload_weight(&lw.ffn_up)?,
-                ),
+                None => {
+                    let ffn_gate = match gate {
+                        Some(gate) => ocl.get_or_upload_weight(gate)?,
+                        None => 0,
+                    };
+                    (ffn_gate, ocl.get_or_upload_weight(&lw.ffn_up)?)
+                }
             };
             let mut layer = OpenClResidentLayer {
                 attn_norm: ocl.upload_f32_vec(&lw.attn_norm)?,
+                attn_norm_bias: ocl.upload_f32_vec(&lw.attn_norm_bias)?,
+                wqkv: 0,
+                wq: 0,
+                wk: 0,
+                wv: 0,
                 wqkv_bias: ocl.upload_f32_vec(&lw.wqkv_bias)?,
                 q_norm: ocl.upload_f32_vec(&lw.q_norm)?,
                 k_norm: ocl.upload_f32_vec(&lw.k_norm)?,
@@ -4410,12 +4438,14 @@ impl Transformer {
                 bk: ocl.upload_f32_vec(&lw.bk)?,
                 bv: ocl.upload_f32_vec(&lw.bv)?,
                 wo: ocl.get_or_upload_weight(&lw.wo)?,
+                wo_bias: ocl.upload_f32_vec(&lw.bo)?,
                 ffn_norm: ocl.upload_f32_vec(&lw.ffn_norm)?,
+                ffn_norm_bias: ocl.upload_f32_vec(&lw.ffn_norm_bias)?,
                 ffn_gate,
                 ffn_up,
                 ffn_up_bias: ocl.upload_f32_vec(&lw.ffn_up_bias)?,
                 ffn_down: ocl.get_or_upload_weight(&lw.ffn_down)?,
-                ..Default::default()
+                ffn_down_bias: ocl.upload_f32_vec(&lw.ffn_down_bias)?,
             };
             if let Some(w) = &lw.wqkv {
                 layer.wqkv = ocl.get_or_upload_weight(w)?;
@@ -4504,6 +4534,8 @@ impl Transformer {
             ocl.write_f32_buffer(res.x, &host_x)
         } else {
             ocl.launch_embed(res.x, res.tok_embd, self.tok_embd.dtype(), tokens, n_embd)
+                && (res.pos_embd == 0
+                    || ocl.launch_add_pos_emb(res.x, res.pos_embd, n_embd, batch, pos))
         };
         if !embedded {
             return Ok(false);
@@ -4531,7 +4563,14 @@ impl Transformer {
                     gemm_scratch,
                 )
             };
-            if !ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.attn_norm, n_embd, eps, 0, batch) {
+            let normed = if self.config.arch.is_gpt2() {
+                ocl.launch_layernorm(
+                    res.xb, res.quant, res.x, gl.attn_norm, gl.attn_norm_bias, n_embd, eps, 0, batch,
+                )
+            } else {
+                ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.attn_norm, n_embd, eps, 0, batch)
+            };
+            if !normed {
                 return Ok(false);
             }
             let qkv = if let Some(w) = &lw.wqkv {
@@ -4565,8 +4604,7 @@ impl Transformer {
                 0
             };
             if !(qkv
-                && ocl.launch_qk_norm(res.q, gl.q_norm, hd, eps, batch * nh)
-                && ocl.launch_qk_norm(res.k, gl.k_norm, hd, eps, batch * nhkv)
+                && ocl.launch_qk_norm(res.q, gl.q_norm, res.k, gl.k_norm, hd, eps, batch * nh, batch * nhkv)
                 && ocl.launch_rope_kv_write(
                     res.q,
                     res.k,
@@ -4602,18 +4640,28 @@ impl Transformer {
                     scale,
                     batch,
                 )
-                && project(res.x, gl.wo, &lw.wo, res.xb2, 0, res.x)
-                && ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.ffn_norm, n_embd, eps, 0, batch))
+                && project(res.x, gl.wo, &lw.wo, res.xb2, gl.wo_bias, res.x)
+                && (if self.config.arch.is_gpt2() {
+                    ocl.launch_layernorm(
+                        res.xb, res.quant, res.x, gl.ffn_norm, gl.ffn_norm_bias, n_embd, eps, 0, batch,
+                    )
+                } else {
+                    ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.ffn_norm, n_embd, eps, 0, batch)
+                }))
             {
                 return Ok(false);
             }
 
-            let wg = lw
-                .ffn_gate
-                .as_ref()
-                .ok_or_else(|| VortexError("missing FFN gate weights".into()))?;
+            let gpt2 = self.config.arch.is_gpt2();
             let packed = gl.ffn_up == 0;
-            let projected = if packed {
+            let projected = if gpt2 {
+                project(res.hb2, gl.ffn_up, &lw.ffn_up, res.xb, gl.ffn_up_bias, 0)
+                    && ocl.launch_gelu_q8_1(res.hb2, res.quant, n_ff, batch)
+            } else if packed {
+                let wg = lw
+                    .ffn_gate
+                    .as_ref()
+                    .ok_or_else(|| VortexError("missing FFN gate weights".into()))?;
                 ocl.project(
                     res.hb,
                     gl.ffn_gate,
@@ -4629,40 +4677,58 @@ impl Transformer {
                     gemm_scratch,
                 )
             } else {
+                let wg = lw
+                    .ffn_gate
+                    .as_ref()
+                    .ok_or_else(|| VortexError("missing FFN gate weights".into()))?;
                 project(res.hb, gl.ffn_gate, wg, res.xb, 0, 0)
                     && project(res.hb2, gl.ffn_up, &lw.ffn_up, res.xb, gl.ffn_up_bias, 0)
             };
+            let (ffn_src, ffn_stride) = if gpt2 {
+                (res.hb2, n_ff)
+            } else if packed {
+                (res.hb, 2 * n_ff)
+            } else {
+                (res.hb, n_ff)
+            };
             if !(projected
-                && ocl.launch_silu_mul(res.hb, res.hb2, res.quant, n_ff, batch, packed)
+                && (gpt2
+                    || ocl.launch_silu_mul(res.hb, res.hb2, res.quant, n_ff, batch, packed))
                 && ocl.project(
                     res.x,
                     gl.ffn_down,
                     lw.ffn_down.dtype(),
                     lw.ffn_down.rows(),
                     lw.ffn_down.cols(),
-                    res.hb,
+                    ffn_src,
                     res.quant,
-                    0,
+                    gl.ffn_down_bias,
                     res.x,
                     batch,
-                    if packed { 2 * n_ff } else { n_ff },
+                    ffn_stride,
                     gemm_scratch,
                 ))
             {
                 return Ok(false);
             }
         }
-        if need_logits && res.output_w != 0
-            && !(ocl.launch_rmsnorm(
-                res.xb,
-                res.quant,
-                res.x,
-                res.output_norm,
-                n_embd,
-                eps,
-                batch - 1,
-                1,
-            ) && ocl.project(
+        if need_logits && res.output_w != 0 {
+            let final_norm = if self.config.arch.is_gpt2() {
+                ocl.launch_layernorm(
+                    res.xb,
+                    res.quant,
+                    res.x,
+                    res.output_norm,
+                    res.output_norm_bias,
+                    n_embd,
+                    eps,
+                    batch - 1,
+                    1,
+                )
+            } else {
+                ocl.launch_rmsnorm(res.xb, res.quant, res.x, res.output_norm, n_embd, eps, batch - 1, 1)
+            };
+            if !final_norm || !ocl.project(
                 res.logits,
                 res.output_w,
                 self.output.dtype(),
@@ -4675,9 +4741,9 @@ impl Transformer {
                 1,
                 n_embd,
                 gemm_scratch,
-            ))
-        {
-            return Ok(false);
+            ) {
+                return Ok(false);
+            }
         }
         for (i, &token) in tokens.iter().enumerate() {
             kv.record_token(pos + i, token);
@@ -10145,7 +10211,7 @@ mod wave2b_tests {
         let file = test_gguf(f.meta, f.entries, f.tensors);
         let mut cpu = Transformer::new(&file, 1).unwrap();
         assert!(cpu.supports_resident_arch(false));
-        assert!(!cpu.supports_resident_arch(true));
+        assert!(cpu.supports_resident_arch(true));
         let mut gpu = Transformer::with_backend(&file, 1, BackendKind::Cuda).unwrap();
         if gpu.backend.cuda().is_none() {
             assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");

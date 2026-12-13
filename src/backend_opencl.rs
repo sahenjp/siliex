@@ -203,9 +203,12 @@ kernels! {
     EmbedTq10 => "embed_tq1_0",
     EmbedTq20 => "embed_tq2_0",
     Quantize => "quantize_q8_1_f32",
-    RmsnormHeads => "rmsnorm_per_head_f32",
+    RmsnormHeads => "rmsnorm_qk_heads_f32",
     SplitQkv => "split_qkv_f32",
     Rmsnorm => "rmsnorm_q8_1_f32",
+    Layernorm => "layernorm_q8_1_f32",
+    AddPos => "add_pos_emb_f32",
+    Gelu => "gelu_q8_1_f32",
     Silu => "silu_mul_q8_1_f32",
     Q4k => "project_q4k",
     Q5k => "gemv_q5_k",
@@ -1555,15 +1558,91 @@ impl OpenClBackend {
         )
     }
 
-    pub fn launch_qk_norm(&self, x: usize, w: usize, hd: usize, eps: f32, heads: usize) -> bool {
+    pub fn launch_layernorm(
+        &self,
+        out: usize,
+        quant: usize,
+        x: usize,
+        w: usize,
+        bias: usize,
+        n: usize,
+        eps: f32,
+        first: usize,
+        batch: usize,
+    ) -> bool {
         use Arg::*;
         let wg = self.workgroup_size;
-        w == 0 || self.dispatch(
-            Kernel::RmsnormHeads,
-            heads * wg,
+        self.dispatch(
+            Kernel::Layernorm,
+            batch * wg,
             wg,
-            &[Mem(x), Mem(w), U32(hd as u32), F32(eps)],
+            &[
+                Mem(out),
+                Mem(quant),
+                Mem(x),
+                Mem(w),
+                Mem(bias),
+                U32(n as u32),
+                F32(eps),
+                U32(first as u32),
+            ],
         )
+    }
+
+    pub fn launch_add_pos_emb(&self, x: usize, pos: usize, cols: usize, batch: usize, base: usize) -> bool {
+        use Arg::*;
+        self.dispatch(
+            Kernel::AddPos,
+            batch * cols,
+            self.workgroup_size,
+            &[
+                Mem(x),
+                Mem(pos),
+                U32(cols as u32),
+                U32(batch as u32),
+                U32(base as u32),
+            ],
+        )
+    }
+
+    pub fn launch_gelu_q8_1(&self, x: usize, quant: usize, n: usize, batch: usize) -> bool {
+        use Arg::*;
+        self.dispatch(
+            Kernel::Gelu,
+            batch * n.div_ceil(32),
+            self.workgroup_size.min(32),
+            &[Mem(x), Mem(quant), U32(n as u32), U32(batch as u32)],
+        )
+    }
+
+    pub fn launch_qk_norm(
+        &self,
+        q: usize,
+        q_norm: usize,
+        k: usize,
+        k_norm: usize,
+        hd: usize,
+        eps: f32,
+        nh: usize,
+        nhkv: usize,
+    ) -> bool {
+        use Arg::*;
+        let wg = self.workgroup_size;
+        (q_norm == 0 && k_norm == 0)
+            || self.dispatch(
+                Kernel::RmsnormHeads,
+                (nh + nhkv) * wg,
+                wg,
+                &[
+                    Mem(q),
+                    Mem(q_norm),
+                    Mem(k),
+                    Mem(k_norm),
+                    U32(nh as u32),
+                    U32(hd as u32),
+                    F32(eps),
+                ],
+            )
     }
 
     pub fn split_qkv(

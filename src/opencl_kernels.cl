@@ -393,11 +393,106 @@ __kernel void rmsnorm_q8_1_f32(__global float* out, __global Q8_1* quant,
     }
 }
 
-__kernel void rmsnorm_per_head_f32(__global float* x, __global const float* w,
-                                   uint head_dim, float eps) {
+// LayerNorm mirrors the host two-pass reference: mean, then variance of the
+// centered values, so greedy parity is preserved bit-for-bit in structure.
+__kernel void layernorm_q8_1_f32(__global float* out, __global Q8_1* quant,
+                                __global const float* x, __global const float* w,
+                                __global const float* b, uint n, float eps, uint first) {
+    __local float totals[8];
+    __local float smem[WG_SIZE];
+    uint token = get_group_id(0);
+    uint lid = get_local_id(0);
+    x += (ulong)(first + token) * n;
+    out += (ulong)token * n;
+    quant += (ulong)token * (n / 32);
+    float4 sum4 = 0.0f;
+    for (uint i = lid; i < n / 4; i += WG_SIZE) {
+        float4 a = vload4(i, x);
+        sum4 += a;
+    }
+    smem[lid] = sum4.s0 + sum4.s1 + sum4.s2 + sum4.s3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < min(8, WG_SIZE)) {
+        float sum = 0.0f;
+        for (uint i = lid; i < WG_SIZE; i += min(8, WG_SIZE)) sum += smem[i];
+        totals[lid] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float mean = 0.0f;
+    for (uint i = 0; i < min(8, WG_SIZE); ++i) mean += totals[i];
+    mean /= (float)n;
+    float4 square = 0.0f;
+    for (uint i = lid; i < n / 4; i += WG_SIZE) {
+        float4 d = vload4(i, x) - mean;
+        square = fma(d, d, square);
+    }
+    smem[lid] = square.s0 + square.s1 + square.s2 + square.s3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < min(8, WG_SIZE)) {
+        float sum = 0.0f;
+        for (uint i = lid; i < WG_SIZE; i += min(8, WG_SIZE)) sum += smem[i];
+        totals[lid] = sum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float sum = 0.0f;
+    for (uint i = 0; i < min(8, WG_SIZE); ++i) sum += totals[i];
+    float scale = rsqrt(sum / (float)n + eps);
+    for (uint block = lid; block < n / 32; block += WG_SIZE) {
+        float16 a = (vload16(2 * block, x) - mean) * scale * vload16(2 * block, w);
+        float16 c = (vload16(2 * block + 1, x) - mean) * scale * vload16(2 * block + 1, w);
+        if (b) {
+            a += vload16(2 * block, b);
+            c += vload16(2 * block + 1, b);
+        }
+        vstore16(a, 2 * block, out);
+        vstore16(c, 2 * block + 1, out);
+        store_q8_1(quant + block, a, c);
+    }
+}
+
+__kernel void add_pos_emb_f32(__global float* x, __global const float* pos,
+                              uint cols, uint batch, uint base) {
+    uint i = get_global_id(0);
+    uint token = i / cols;
+    if (token >= batch) return;
+    uint c = i % cols;
+    x[i] += pos[(ulong)(base + token) * cols + c];
+}
+
+__kernel void gelu_q8_1_f32(__global float* x, __global Q8_1* quant,
+                            uint n, uint batch) {
+    uint gid = get_global_id(0);
+    uint blocks = (n + 31) / 32;
+    uint token = gid / blocks;
+    if (token >= batch) return;
+    uint block = gid % blocks;
+    __global float* xt = x + (ulong)token * n;
+    uint i = block * 32;
+    if (i + 32 <= n) {
+        float16 a = vload16(0, xt + i);
+        float16 b = vload16(1, xt + i);
+        a = 0.5f * a * (1.0f + tanh(0.7978846f * (a + 0.044715f * a * a * a)));
+        b = 0.5f * b * (1.0f + tanh(0.7978846f * (b + 0.044715f * b * b * b)));
+        vstore16(a, 0, xt + i);
+        vstore16(b, 1, xt + i);
+        store_q8_1(quant + (ulong)token * blocks + block, a, b);
+    } else {
+        for (; i < n; ++i) {
+            float v = xt[i];
+            xt[i] = 0.5f * v * (1.0f + tanh(0.7978846f * (v + 0.044715f * v * v * v)));
+        }
+    }
+}
+
+__kernel void rmsnorm_qk_heads_f32(__global float* q, __global const float* qw,
+                                    __global float* k, __global const float* kw,
+                                    uint nh, uint head_dim, float eps) {
+    uint head = get_group_id(0);
+    uint kv = head >= nh;
+    __global float* x = (kv ? k : q) + (ulong)(kv ? head - nh : head) * head_dim;
+    __global const float* w = kv ? kw : qw;
     __local float sums[WG_SIZE];
     uint lid = get_local_id(0);
-    x += (ulong)get_group_id(0) * head_dim;
     float sum = 0.0f;
     for (uint i = lid; i < head_dim; i += WG_SIZE) sum = fma(x[i], x[i], sum);
     float scale = rsqrt(wg_reduce(sum, sums, lid) / (float)head_dim + eps);
@@ -705,45 +800,60 @@ inline int dot_u4_i8x16(ushort8 w, char16 x) {
     return sum_i4(dot.lo + dot.hi);
 }
 
-inline float gemv_k_row(__global const uchar* w, __local const Q8_1* x,
-                        uint blocks, uint lane, uint q6) {
+// The two quantization paths stay in separate functions so the chunk loop
+// can keep several payloads in flight without inflating register pressure.
+inline float gemv_k_row_q4(__global const uchar* w, __local const Q8_1* x,
+                           uint blocks, uint lane) {
     float accum = 0.0f;
-    // Eight neighboring lanes share the loads from each super-block.
+    _Pragma("unroll 4")
     for (uint chunk = lane; chunk < blocks; chunk += MAT_LANES) {
         uint sub = chunk % 8;
-        if (q6) {
-            __global const uchar* wb = w + chunk / 8 * 210;
-            uint h = sub / 4;
-            uint part = (sub / 2) % 2;
-            uint offset = 16 * (sub % 2);
-            uchar16 lo = as_uchar16(vload8(0, (__global const ushort*)(wb + 64 * h + 32 * part + offset)));
-            uchar16 hi = as_uchar16(vload8(0, (__global const ushort*)(wb + 128 + 32 * h + offset))) >> (2 * part);
-            char16 a = as_char16((lo & (uchar16)15) | ((hi & (uchar16)3) << 4)) - (char16)32;
-            char16 b = as_char16((lo >> 4) | ((hi & (uchar16)48))) - (char16)32;
-            float d = vload_half(104, (__global const half*)wb);
-            __global const char* scales = (__global const char*)wb + 192 + 8 * h + 2 * part + sub % 2;
-            __local const Q8_1* x0 = x + (chunk / 4) * 4 + part;
-            __local const Q8_1* x1 = x0 + 2;
-            accum = fma(d * (float)scales[0] * x0->d, (float)dot_i8x16(a, vload16(sub % 2, x0->qs)), accum);
-            accum = fma(d * (float)scales[4] * x1->d, (float)dot_i8x16(b, vload16(sub % 2, x1->qs)), accum);
-        } else {
-            __global const uchar* wb = w + chunk / 8 * 144;
-            uint j = sub & ~1u;
-            ushort8 q = as_ushort8(vload4(0, (__global const uint*)(wb + 16 + 16 * sub)));
-            uint sc0, mn0, sc1, mn1;
-            q4k_scale_min(wb + 4, j, &sc0, &mn0);
-            q4k_scale_min(wb + 4, j + 1, &sc1, &mn1);
-            float2 d = vload_half2(0, (__global const half*)wb);
-            __local const Q8_1* x0 = x + (chunk & ~1u);
-            __local const Q8_1* x1 = x0 + 1;
-            if ((sub & 1) == 0) accum -= d.s1 * (mn0 * x0->sum + mn1 * x1->sum);
-            accum = fma(d.s0 * (float)sc0 * x0->d,
-                        (float)dot_u4_i8x16(q, vload16(sub % 2, x0->qs)), accum);
-            accum = fma(d.s0 * (float)sc1 * x1->d,
-                        (float)dot_u4_i8x16(q >> 4, vload16(sub % 2, x1->qs)), accum);
-        }
+        __global const uchar* wb = w + chunk / 8 * 144;
+        uint j = sub & ~1u;
+        ushort8 q = as_ushort8(vload4(0, (__global const uint*)(wb + 16 + 16 * sub)));
+        uint sc0, mn0, sc1, mn1;
+        q4k_scale_min(wb + 4, j, &sc0, &mn0);
+        q4k_scale_min(wb + 4, j + 1, &sc1, &mn1);
+        float2 d = vload_half2(0, (__global const half*)wb);
+        __local const Q8_1* x0 = x + (chunk & ~1u);
+        __local const Q8_1* x1 = x0 + 1;
+        if ((sub & 1) == 0) accum -= d.s1 * (mn0 * x0->sum + mn1 * x1->sum);
+        accum = fma(d.s0 * (float)sc0 * x0->d,
+                    (float)dot_u4_i8x16(q, vload16(sub % 2, x0->qs)), accum);
+        accum = fma(d.s0 * (float)sc1 * x1->d,
+                    (float)dot_u4_i8x16(q >> 4, vload16(sub % 2, x1->qs)), accum);
     }
     return accum;
+}
+
+inline float gemv_k_row_q6(__global const uchar* w, __local const Q8_1* x,
+                           uint blocks, uint lane) {
+    float accum = 0.0f;
+    _Pragma("unroll 4")
+    for (uint chunk = lane; chunk < blocks; chunk += MAT_LANES) {
+        uint sub = chunk % 8;
+        __global const uchar* wb = w + chunk / 8 * 210;
+        uint h = sub / 4;
+        uint part = (sub / 2) % 2;
+        uint offset = 16 * (sub % 2);
+        uchar16 lo = as_uchar16(vload8(0, (__global const ushort*)(wb + 64 * h + 32 * part + offset)));
+        uchar16 hi = as_uchar16(vload8(0, (__global const ushort*)(wb + 128 + 32 * h + offset))) >> (2 * part);
+        char16 a = as_char16((lo & (uchar16)15) | ((hi & (uchar16)3) << 4)) - (char16)32;
+        char16 b = as_char16((lo >> 4) | ((hi & (uchar16)48))) - (char16)32;
+        float d = vload_half(104, (__global const half*)wb);
+        __global const char* scales = (__global const char*)wb + 192 + 8 * h + 2 * part + sub % 2;
+        __local const Q8_1* x0 = x + (chunk / 4) * 4 + part;
+        __local const Q8_1* x1 = x0 + 2;
+        accum = fma(d * (float)scales[0] * x0->d, (float)dot_i8x16(a, vload16(sub % 2, x0->qs)), accum);
+        accum = fma(d * (float)scales[4] * x1->d, (float)dot_i8x16(b, vload16(sub % 2, x1->qs)), accum);
+    }
+    return accum;
+}
+
+inline float gemv_k_row(__global const uchar* w, __local const Q8_1* x,
+                        uint blocks, uint lane, uint q6) {
+    return q6 ? gemv_k_row_q6(w, x, blocks, lane)
+              : gemv_k_row_q4(w, x, blocks, lane);
 }
 
 #define GEMV_ROWS (MAT_WG / MAT_LANES)
