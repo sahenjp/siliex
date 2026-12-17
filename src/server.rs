@@ -8,7 +8,7 @@ use crate::sampler::Sampler;
 use crate::scheduler::{ContinuousBatchScheduler, PrefixCacheMetrics, SchedulerEvent, SchedulerRequest};
 use crate::tokenizer::{ChatMessage, ChatRole, Tokenizer};
 use crate::transformer::Transformer;
-use crate::types::{KvDtype, Result, SampleParams, VortexError};
+use crate::types::{KvDtype, Result, SampleParams, SiliexError};
 use http::{Request, RequestError};
 use json::Value;
 use std::io::{self, Write};
@@ -89,7 +89,7 @@ impl ImageApi {
             status.photon = model.photon_stats();
         }
         self.pipeline.partitioner().set_llm_used(model.vram_used_bytes().div_ceil(1024 * 1024))
-            .map_err(|error| VortexError(error.to_string()))
+            .map_err(|error| SiliexError(error.to_string()))
     }
 
     fn status_json(&self, telemetry: SchedulerTelemetry) -> String {
@@ -161,7 +161,7 @@ impl<'a> HttpServer<'a> {
         };
         {
             let model = self.model.lock()
-                .map_err(|_| VortexError("inference engine is unavailable".into()))?;
+                .map_err(|_| SiliexError("inference engine is unavailable".into()))?;
             api.update_model(&model)?;
         }
         self.image_api = Some(Arc::new(api));
@@ -170,8 +170,8 @@ impl<'a> HttpServer<'a> {
 
     pub fn serve(&self, host: &str, port: u16) -> Result<()> {
         let listener = TcpListener::bind((host, port))
-            .map_err(|e| VortexError(format!("bind() failed on {host}:{port}: {e}")))?;
-        println!("vortex-llm server listening on http://{host}:{port}/ (Playground + OpenAI API)");
+            .map_err(|e| SiliexError(format!("bind() failed on {host}:{port}: {e}")))?;
+        println!("siliex server listening on http://{host}:{port}/ (Playground + OpenAI API)");
         let connections = AtomicUsize::new(0);
         let completions = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -186,7 +186,7 @@ impl<'a> HttpServer<'a> {
                     let image_api = self.image_api.clone();
                     let telemetry = Arc::clone(&self.telemetry);
                     std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let context = model.lock().map_err(|_| VortexError("inference engine is unavailable".into()))
+                        let context = model.lock().map_err(|_| SiliexError("inference engine is unavailable".into()))
                             .and_then(|mut engine| engine.bind_inference_thread());
                         let _context = match context {
                             Ok(context) => context,
@@ -432,7 +432,7 @@ impl<'a> HttpServer<'a> {
                     break;
                 }
                 Ok(SchedulerEvent::Error(message)) => {
-                    return response.inference_error(&VortexError(message));
+                    return response.inference_error(&SiliexError(message));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if client_disconnected(response.stream) {
@@ -440,7 +440,7 @@ impl<'a> HttpServer<'a> {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return response.inference_error(&VortexError("inference worker disconnected".into()));
+                    return response.inference_error(&SiliexError("inference worker disconnected".into()));
                 }
             }
         }
@@ -570,11 +570,11 @@ fn handle_connection(
             stream,
             "200 OK",
             "application/json",
-            r#"{"status":"ok","engine":"vortex-llm"}"#,
+            r#"{"status":"ok","engine":"siliex"}"#,
         ),
         "/v1/models" => {
             let body = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"vortex\"}}]}}",
+                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"created\":{},\"owned_by\":\"siliex\"}}]}}",
                 json_escape(model_name),
                 unix_time()
             );
@@ -858,7 +858,7 @@ impl GenerationResponse<'_> {
         Ok(())
     }
 
-    fn inference_error(&mut self, err: &VortexError) -> Result<()> {
+    fn inference_error(&mut self, err: &SiliexError) -> Result<()> {
         if self.streaming {
             self.stream.write_all(
                 format!("data: {}\n\ndata: [DONE]\n\n", error_json(&err.to_string())).as_bytes(),
@@ -907,11 +907,11 @@ impl GenerationResponse<'_> {
         let created = self.created;
         let body = if self.is_chat {
             format!(
-                "{{\"id\":\"chatcmpl-vortex-{created}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{usage}}}"
+                "{{\"id\":\"chatcmpl-siliex-{created}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{usage}}}"
             )
         } else {
             format!(
-                "{{\"id\":\"cmpl-vortex-{created}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"text\":\"{text}\",\"finish_reason\":\"{reason}\"}}],\"usage\":{usage}}}"
+                "{{\"id\":\"cmpl-siliex-{created}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"text\":\"{text}\",\"finish_reason\":\"{reason}\"}}],\"usage\":{usage}}}"
             )
         };
         send_response(self.stream, "200 OK", "application/json", &body)
@@ -971,11 +971,11 @@ fn sse_chunk_with_role(
             "{}".to_string()
         };
         format!(
-            "data: {{\"id\":\"chatcmpl-vortex-{created}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"vortex_completion_tokens\":{completion_tokens},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{reason}}}]}}\n\n"
+            "data: {{\"id\":\"chatcmpl-siliex-{created}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"siliex_completion_tokens\":{completion_tokens},\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":{reason}}}]}}\n\n"
         )
     } else {
         format!(
-            "data: {{\"id\":\"cmpl-vortex-{created}\",\"object\":\"text_completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"text\":\"{content}\",\"finish_reason\":{reason}}}]}}\n\n"
+            "data: {{\"id\":\"cmpl-siliex-{created}\",\"object\":\"text_completion.chunk\",\"created\":{created},\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"text\":\"{content}\",\"finish_reason\":{reason}}}]}}\n\n"
         )
     }
 }
@@ -990,9 +990,9 @@ fn sse_usage_chunk(
     let total_tokens = prompt_tokens + completion_tokens;
     let model = json_escape(model);
     let (id, object) = if is_chat {
-        (format!("chatcmpl-vortex-{created}"), "chat.completion.chunk")
+        (format!("chatcmpl-siliex-{created}"), "chat.completion.chunk")
     } else {
-        (format!("cmpl-vortex-{created}"), "text_completion.chunk")
+        (format!("cmpl-siliex-{created}"), "text_completion.chunk")
     };
     format!(
         "data: {{\"id\":\"{id}\",\"object\":\"{object}\",\"created\":{created},\"model\":\"{model}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}\n\n"
@@ -1154,7 +1154,7 @@ mod tests {
     fn playground_contains_local_api_and_telemetry_controls() {
         let html = playground_html();
         for marker in [
-            "/v1/chat/completions", "vortex_completion_tokens", "response_format",
+            "/v1/chat/completions", "siliex_completion_tokens", "response_format",
             "chat-temperature", "chat-tokens", "chat-json", "512x512", "768x768",
             "1024x1024", "/v1/images/models", "/v1/images/models/select",
             "/v1/images/generations", "report.summary", "data:image/png;base64,",

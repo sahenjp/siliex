@@ -2,7 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::dynlib::DynLib;
-use crate::types::{err, DType, Result, TensorView, VortexError};
+use crate::types::{err, DType, Result, TensorView, SiliexError};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 
@@ -288,7 +288,7 @@ impl HipBackend {
             if (fns.device_count)(&mut count) != HIP_SUCCESS || count <= 0 {
                 return None;
             }
-            let preferred = std::env::var("VORTEX_HIP_DEVICE")
+            let preferred = std::env::var("SILIEX_HIP_DEVICE")
                 .ok()
                 .and_then(|v| v.parse::<i32>().ok())
                 .filter(|&i| i >= 0 && i < count);
@@ -429,13 +429,13 @@ impl HipBackend {
         wave_size: usize,
     ) -> Option<(HipModule, HashMap<&'static str, HipFunction>)> {
         let source = CString::new(include_str!("hip_kernels.cpp")).ok()?;
-        let name = c"vortex_hip_kernels.cpp";
+        let name = c"siliex_hip_kernels.cpp";
         let arch_opt = CString::new(format!("--gpu-architecture={arch}")).ok()?;
         let wave_opt = CString::new(format!("-DWAVE_SIZE={wave_size}")).ok()?;
         let sdot = if arch.starts_with("gfx9") {
-            c"-DVORTEX_USE_SDOT4=1".as_ptr()
+            c"-DSILIEX_USE_SDOT4=1".as_ptr()
         } else {
-            c"-DVORTEX_USE_SDOT4=0".as_ptr()
+            c"-DSILIEX_USE_SDOT4=0".as_ptr()
         };
         let opt2 = c"-O3";
         let stdopt = c"-std=c++17";
@@ -460,7 +460,7 @@ impl HipBackend {
         }
         let compile_rc = (rtc.compile)(program, options.len() as i32, options.as_ptr());
         if compile_rc != HIPRTC_SUCCESS {
-            if std::env::var_os("VORTEX_HIP_DEBUG").is_some() {
+            if std::env::var_os("SILIEX_HIP_DEBUG").is_some() {
                 if let (Some(size_fn), Some(log_fn)) = (rtc.log_size, rtc.log) {
                     let mut size = 0usize;
                     if size_fn(program, &mut size) == HIPRTC_SUCCESS && size > 1 {
@@ -1130,17 +1130,17 @@ impl HipBackend {
         };
         let x_bytes = cols
             .checked_mul(4)
-            .ok_or_else(|| VortexError("HIP input size overflow".into()))?;
+            .ok_or_else(|| SiliexError("HIP input size overflow".into()))?;
         let q8_bytes = cols
             .div_ceil(32)
             .checked_mul(Q8_1_BLOCK_BYTES)
-            .ok_or_else(|| VortexError("HIP q8 size overflow".into()))?;
+            .ok_or_else(|| SiliexError("HIP q8 size overflow".into()))?;
         let x_alloc = x_bytes
             .checked_add(q8_bytes)
-            .ok_or_else(|| VortexError("HIP input allocation overflow".into()))?;
+            .ok_or_else(|| SiliexError("HIP input allocation overflow".into()))?;
         let out_bytes = rows
             .checked_mul(4)
-            .ok_or_else(|| VortexError("HIP output size overflow".into()))?;
+            .ok_or_else(|| SiliexError("HIP output size overflow".into()))?;
         if !self.ensure_scratch(x_alloc, out_bytes) {
             return err("HIP scratch allocation failed");
         }

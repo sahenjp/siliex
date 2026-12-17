@@ -1017,7 +1017,7 @@ pub struct PreparedModel {
     pub report: SwitchReport,
 }
 
-/// OpenAI-compatible response object plus Vortex telemetry.
+/// OpenAI-compatible response object plus Siliex telemetry.
 #[derive(Debug, Clone)]
 pub struct ImageGenResponse {
     pub created: u64,
@@ -1041,7 +1041,7 @@ impl ImageGenResponse {
             None => "null".to_string(),
         };
         format!(
-            "{{\"created\":{},\"data\":[{{\"b64_json\":\"{}\"}}],\"vortex_report\":{{\"model\":\"{}\",\"previous_model\":{},\"active_model\":\"{}\",\"switched\":{},\"evicted\":{},\"switch_reason\":\"{}\",\"summary\":\"{}\",\"switch_ms\":{},\"gen_ms\":{},\"queue_ms\":{},\"backend\":\"{}\",\"width\":{},\"height\":{},\"steps\":{},\"seed\":{},\"warning\":{},\"vram\":{}}}}}",
+            "{{\"created\":{},\"data\":[{{\"b64_json\":\"{}\"}}],\"siliex_report\":{{\"model\":\"{}\",\"previous_model\":{},\"active_model\":\"{}\",\"switched\":{},\"evicted\":{},\"switch_reason\":\"{}\",\"summary\":\"{}\",\"switch_ms\":{},\"gen_ms\":{},\"queue_ms\":{},\"backend\":\"{}\",\"width\":{},\"height\":{},\"steps\":{},\"seed\":{},\"warning\":{},\"vram\":{}}}}}",
             self.created,
             self.b64_json,
             json_escape(&self.switch_report.active_model),
@@ -1166,7 +1166,7 @@ impl ImagePipelineOrchestrator {
         let mut workers = Vec::new();
         for index in 0..inner.config.max_concurrent_image_jobs {
             let worker_inner = Arc::clone(&inner);
-            let name = format!("vortex-image-{index}");
+            let name = format!("siliex-image-{index}");
             match std::thread::Builder::new()
                 .name(name)
                 .spawn(move || image_worker_loop(worker_inner))
@@ -1946,7 +1946,7 @@ impl ImageOutputDirectory {
         let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let path = std::env::temp_dir().join(format!("vortex-image-{}-{nanos}-{counter}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("siliex-image-{}-{nanos}-{counter}", std::process::id()));
         let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -2720,7 +2720,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_generate_returns_openai_json_and_vortex_report() {
+    fn explicit_generate_returns_openai_json_and_siliex_report() {
         let orchestrator = ImagePipelineOrchestrator::new(test_config()).unwrap();
         let response = orchestrator
             .generate_image(&small_request("builtin-preview"))
@@ -2731,7 +2731,7 @@ mod tests {
         let json = response.to_json();
         assert!(json.contains("\"data\":[{\"b64_json\":"));
         let parsed = parse_json(&json).unwrap();
-        let summary = parsed.get("vortex_report").unwrap().get("summary").unwrap();
+        let summary = parsed.get("siliex_report").unwrap().get("summary").unwrap();
         assert_eq!(summary.as_str(), Some(response.switch_report.summary().as_str()));
         assert!(response.switch_report.summary().starts_with("Model: builtin-preview (activated;"));
         assert!(json.contains("\"model\":\"builtin-preview\""));

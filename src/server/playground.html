@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vortex Playground</title>
+  <title>Siliex Playground</title>
   <style>
     :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; color: #ebf0ff; background: #0b101c; }
     * { box-sizing: border-box; }
@@ -41,7 +41,7 @@
 </head>
 <body>
 <main>
-  <h1>Vortex Playground</h1>
+  <h1>Siliex Playground</h1>
   <section class="glass" aria-labelledby="gpu-title">
     <h2 id="gpu-title">Live GPU telemetry</h2>
     <div class="bar" aria-hidden="true">
@@ -190,7 +190,7 @@
     try {
       await streamChat(chunk => {
         const text = chunk.choices?.[0]?.delta?.content;
-        tokens = chunk.vortex_completion_tokens ?? tokens;
+        tokens = chunk.siliex_completion_tokens ?? tokens;
         if (text) {
           if (firstToken === undefined) {
             firstToken = performance.now() - start;
@@ -265,7 +265,7 @@
         size: byId('image-size').value,
         prompt,
       }));
-      const report = result.vortex_report;
+      const report = result.siliex_report;
       imageOutput.src = 'data:image/png;base64,' + result.data[0].b64_json;
       imageOutput.alt = 'Generated image for ' + prompt;
       imageOutput.hidden = false;

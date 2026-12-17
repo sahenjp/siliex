@@ -1,7 +1,7 @@
 //! GGUF importance, ternary, and microscaling block decoders.
 
 use crate::quant::{f16_to_f32_scalar, ActQ8_0, BlockQ8_K};
-use crate::types::{DType, Result, VortexError};
+use crate::types::{DType, Result, SiliexError};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -217,7 +217,7 @@ fn write_scaled(dst: &mut [f32], codes: &[i8], scale: f32) {
 
 pub(crate) fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     if !dst.len().is_multiple_of(dtype.block_size()) || src.len() < dtype.row_bytes(dst.len()) {
-        return Err(VortexError(format!(
+        return Err(SiliexError(format!(
             "invalid {} tensor row length",
             dtype.name()
         )));

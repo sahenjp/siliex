@@ -1,7 +1,7 @@
 // Index arithmetic identifies SIMD lanes and offsets within quantized blocks.
 #![allow(clippy::needless_range_loop)]
 
-use crate::types::{DType, Result, VortexError};
+use crate::types::{DType, Result, SiliexError};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -680,12 +680,12 @@ fn dequantize_qk<const Q2: bool>(src: &[u8], dst: &mut [f32], block_bytes: usize
 pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     let n = dst.len();
     if !n.is_multiple_of(dtype.block_size()) {
-        return Err(VortexError(format!("invalid {} tensor row length", dtype.name())));
+        return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
     }
     match dtype {
         DType::F32 => {
             if src.len() < n * 4 {
-                return Err(VortexError("short F32 tensor row".into()));
+                return Err(SiliexError("short F32 tensor row".into()));
             }
             for i in 0..n {
                 dst[i] = read_f32_le(src, i * 4);
@@ -693,7 +693,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         DType::F16 => {
             if src.len() < n * 2 {
-                return Err(VortexError("short F16 tensor row".into()));
+                return Err(SiliexError("short F16 tensor row".into()));
             }
             for i in 0..n {
                 dst[i] = f16_to_f32_scalar(read_u16_le(src, i * 2));
@@ -701,7 +701,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         DType::BF16 => {
             if src.len() < n * 2 {
-                return Err(VortexError("short BF16 tensor row".into()));
+                return Err(SiliexError("short BF16 tensor row".into()));
             }
             for i in 0..n {
                 dst[i] = bf16_to_f32_scalar(read_u16_le(src, i * 2));
@@ -710,7 +710,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q8_0 => {
             let nb = n / 32;
             if src.len() < nb * Q8_0_BLOCK_BYTES {
-                return Err(VortexError("short Q8_0 tensor row".into()));
+                return Err(SiliexError("short Q8_0 tensor row".into()));
             }
             for b in 0..nb {
                 let base = b * Q8_0_BLOCK_BYTES;
@@ -723,7 +723,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q4_0 => {
             let nb = n / 32;
             if src.len() < nb * Q4_0_BLOCK_BYTES {
-                return Err(VortexError("short Q4_0 tensor row".into()));
+                return Err(SiliexError("short Q4_0 tensor row".into()));
             }
             for b in 0..nb {
                 let base = b * Q4_0_BLOCK_BYTES;
@@ -738,7 +738,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q2_K | DType::Q3_K => {
             let block_bytes = dtype.type_bytes();
             if src.len() < dtype.row_bytes(n) {
-                return Err(VortexError(format!("invalid {} tensor row length", dtype.name())));
+                return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
             }
             match dtype {
                 DType::Q2_K => dequantize_qk::<true>(src, dst, block_bytes),
@@ -757,7 +757,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q4_K => {
             let nb = n / 256;
             if src.len() < nb * Q4_K_BLOCK_BYTES {
-                return Err(VortexError("short Q4_K tensor row".into()));
+                return Err(SiliexError("short Q4_K tensor row".into()));
             }
             for b in 0..nb {
                 let base = b * Q4_K_BLOCK_BYTES;
@@ -783,7 +783,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q5_K => {
             let nb = n / 256;
             if src.len() < nb * Q5_K_BLOCK_BYTES {
-                return Err(VortexError("short Q5_K tensor row".into()));
+                return Err(SiliexError("short Q5_K tensor row".into()));
             }
             for b in 0..nb {
                 let base = b * Q5_K_BLOCK_BYTES;
@@ -814,7 +814,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q6_K => {
             let nb = n / 256;
             if src.len() < nb * Q6_K_BLOCK_BYTES {
-                return Err(VortexError("short Q6_K tensor row".into()));
+                return Err(SiliexError("short Q6_K tensor row".into()));
             }
             for b in 0..nb {
                 let base = b * Q6_K_BLOCK_BYTES;
@@ -843,7 +843,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         DType::Q8_1 | DType::Q8_K => {
             if src.len() < dtype.row_bytes(n) {
-                return Err(VortexError(format!("invalid {} tensor row length", dtype.name())));
+                return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
             }
             for (block, values) in src
                 .chunks_exact(dtype.type_bytes())
@@ -873,7 +873,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         | DType::I64
         | DType::F64 => return crate::quant_iq::dequantize_row(dtype, src, dst),
         DType::Unknown => {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "unsupported dequantize_row dtype: {}",
                 dtype.name()
             )));

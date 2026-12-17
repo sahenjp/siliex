@@ -3,7 +3,7 @@ use crate::backend_hip::HipBackend;
 use crate::backend_opencl::OpenClBackend;
 use crate::quant::*;
 use crate::thread_pool::ThreadPool;
-use crate::types::{DType, Result, TensorView, VortexError};
+use crate::types::{DType, Result, TensorView, SiliexError};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ impl BackendKind {
             "cuda" => Ok(Self::Cuda),
             "hip" | "rocm" | "amd" => Ok(Self::Hip),
             "opencl" | "ocl" | "cl" => Ok(Self::OpenCl),
-            _ => Err(VortexError(format!(
+            _ => Err(SiliexError(format!(
                 "unknown backend: {s} (expected: auto|cpu|cuda|hip|opencl)"
             ))),
         }
@@ -56,7 +56,7 @@ struct CachedRepack {
 impl RepackCache {
     fn new() -> Self {
         Self {
-            enabled: std::env::var_os("VORTEX_CPU_NO_REPACK").is_none_or(|v| v != "1")
+            enabled: std::env::var_os("SILIEX_CPU_NO_REPACK").is_none_or(|v| v != "1")
                 && avx2_runtime_present(),
             full: false,
             remaining: 0,
@@ -196,7 +196,7 @@ impl CpuBackend {
         let cols = w.cols();
         let dtype = w.dtype();
         let block_size = dtype.block_size();
-        let shape_error = || VortexError(format!("bad matmul shape for tensor {}", w.meta.name));
+        let shape_error = || SiliexError(format!("bad matmul shape for tensor {}", w.meta.name));
         if out_len < rows
             || x_len < cols
             || !cols.is_multiple_of(block_size)
@@ -407,7 +407,7 @@ impl CpuBackend {
                 });
             }
             _ => {
-                return Err(VortexError(format!(
+                return Err(SiliexError(format!(
                     "unsupported matmul dtype: {}",
                     dtype.name()
                 )))
@@ -1053,7 +1053,7 @@ impl CpuBackend {
                 });
             }
             _ => {
-                return Err(VortexError(format!(
+                return Err(SiliexError(format!(
                     "unsupported batched matmul dtype: {}",
                     dtype.name()
                 )))
@@ -1068,7 +1068,7 @@ impl CpuBackend {
         }
         let cols = specs[0].w.cols();
         if x.len() < cols {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "input vector shorter than projection width".into(),
             ));
         }
@@ -1079,7 +1079,7 @@ impl CpuBackend {
             let w = spec.w;
             let (rows, _, _) = Self::check_shape(spec.out.len(), x.len(), w, spec.bias)?;
             if w.cols() != cols {
-                return Err(VortexError(format!(
+                return Err(SiliexError(format!(
                     "bad fused matmul shape for tensor {}",
                     w.meta.name
                 )));
@@ -1102,7 +1102,7 @@ impl CpuBackend {
                 | DType::Q8_1
                 | DType::Q8_K => {}
                 dtype => {
-                    return Err(VortexError(format!(
+                    return Err(SiliexError(format!(
                         "unsupported fused matmul dtype: {}",
                         dtype.name()
                     )))

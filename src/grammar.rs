@@ -1,5 +1,5 @@
 use crate::tokenizer::Tokenizer;
-use crate::types::{Result, VortexError};
+use crate::types::{Result, SiliexError};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -499,7 +499,7 @@ impl JsonGrammar {
         if allowed {
             Ok(())
         } else {
-            Err(VortexError(
+            Err(SiliexError(
                 "no valid token for the current JSON grammar state".into(),
             ))
         }

@@ -1072,7 +1072,7 @@ mod checks {
             wf32(buf, v);
         };
         kv_str(&mut buf, "general.architecture", arch);
-        kv_str(&mut buf, "general.name", "vortex-synth-4L");
+        kv_str(&mut buf, "general.name", "siliex-synth-4L");
         kv_u32(&mut buf, &format!("{arch}.context_length"), context);
         kv_u32(&mut buf, &format!("{arch}.embedding_length"), embd as u32);
         kv_u32(&mut buf, &format!("{arch}.block_count"), N_LAYER as u32);
@@ -1181,7 +1181,7 @@ mod checks {
 
     #[test]
     fn test_synthetic_gguf_transformer_prefill_sanity() {
-        let path = std::env::temp_dir().join("vortex_synth_llama_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_llama_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1222,7 +1222,7 @@ mod checks {
 
     #[test]
     fn test_extra_quantized_token_embeddings() {
-        let path = std::env::temp_dir().join("vortex_synth_quant_embedding_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_quant_embedding_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         let prompt = [2, 1, 7, 4, 25, 24, 62, 32];
         for dtype in EXTRA_QUANTS {
@@ -1250,7 +1250,7 @@ mod checks {
 
     #[test]
     fn test_gemma2_post_norms_and_softcapping() {
-        let path = std::env::temp_dir().join("vortex_synth_gemma2_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_gemma2_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         synthetic_dense_gguf_impl(&path_s, DType::F32, false, true, 64, 99);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1281,7 +1281,7 @@ mod checks {
     fn test_qwen3_q8_head_norm_prefill_and_resident_decode_match_cpu() {
         use crate::backend::BackendKind;
 
-        let path = std::env::temp_dir().join("vortex_synth_qwen3_q8.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_qwen3_q8.gguf");
         let path_s = path.to_string_lossy();
         synthetic_dense_gguf(&path_s, DType::Q8_0, true);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1295,7 +1295,7 @@ mod checks {
         if has_cuda {
             assert!(summary.contains("resident layers 4/4"), "{summary}");
         } else {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "{summary}");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "{summary}");
         }
         let opencl_summary = opencl.backend_summary();
         let has_opencl = opencl_summary.starts_with("OpenCL");
@@ -1378,7 +1378,7 @@ mod checks {
         use crate::photon::{convert_gguf_to_photon, PhotonConvertOptions};
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("vortex_photon_input_{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("siliex_photon_input_{}.gguf", std::process::id()));
         let converted = path.with_extension("photon.gguf");
         synthetic_dense_gguf_impl(&path.to_string_lossy(), DType::F32, false, false, 128, 99);
         convert_gguf_to_photon(&path, &converted, PhotonConvertOptions::default()).unwrap();
@@ -1428,7 +1428,7 @@ mod checks {
         use crate::backend::BackendKind;
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("vortex_cuda_hybrid_{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("siliex_cuda_hybrid_{}.gguf", std::process::id()));
         let path_str = path.to_string_lossy();
         synthetic_dense_gguf(&path_str, DType::Q8_0, true);
         let gguf = GgufFile::open(path_str).unwrap();
@@ -1438,7 +1438,7 @@ mod checks {
         if !summary.ends_with(", MMA prefill") {
             drop((full, gguf));
             std::fs::remove_file(path).unwrap();
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "{summary}");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "{summary}");
             return;
         }
         let prompt: Vec<_> = (0..64).map(|i| (i * 13 + 5) % 64).collect();
@@ -1475,7 +1475,7 @@ mod checks {
         use crate::backend::BackendKind;
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("vortex_cuda_batch_{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("siliex_cuda_batch_{}.gguf", std::process::id()));
         let path_s = path.to_string_lossy();
         synthetic_dense_gguf(&path_s, DType::Q8_0, true);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1486,7 +1486,7 @@ mod checks {
             TransformerOptions { cuda_batch_slots: 8, ..TransformerOptions::default() },
         ).unwrap();
         if !model.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none());
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none());
         } else {
             assert!(model.backend_summary().contains("8 CUDA decode slots"));
             for slots in [2, 4, 8] {
@@ -1538,7 +1538,7 @@ mod checks {
         use crate::backend::BackendKind;
         use crate::transformer::{GpuLayers, TransformerOptions};
 
-        let path = std::env::temp_dir().join("vortex_synth_offload_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_offload_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1604,7 +1604,7 @@ mod checks {
 
     #[test]
     fn test_layerskip_split_forward_exactness_and_lossless_greedy_generation() {
-        let path = std::env::temp_dir().join("vortex_synth_layerskip_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_layerskip_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1708,7 +1708,7 @@ mod checks {
     #[test]
     fn test_json_grammar_accepts_nested_valid_json_and_rejects_invalid() {
         let mut g = JsonGrammar::new();
-        let valid = br#"{"name":"vortex\u0041","ok":true,"bad":null,"nums":[-0.5e+2,3,1.2E-7],"nest":{"a":[]}}"#;
+        let valid = br#"{"name":"siliex\u0041","ok":true,"bad":null,"nums":[-0.5e+2,3,1.2E-7],"nest":{"a":[]}}"#;
         for &b in valid {
             assert!(g.advance_byte(b), "valid JSON byte rejected: {}", b as char);
         }
@@ -1922,7 +1922,7 @@ mod checks {
                 v
             }),
         ] {
-            let path = std::env::temp_dir().join(format!("vortex_bad_{name}.gguf"));
+            let path = std::env::temp_dir().join(format!("siliex_bad_{name}.gguf"));
             std::fs::write(&path, bytes).unwrap();
             let path_s = path.to_string_lossy().into_owned();
             let result = std::panic::catch_unwind(|| GgufFile::open(&path_s));
@@ -2001,7 +2001,7 @@ mod checks {
             wu32(buf, v);
         };
         kv_str(&mut buf, "general.architecture", "qwen3moe");
-        kv_str(&mut buf, "general.name", "vortex-synth-moe");
+        kv_str(&mut buf, "general.name", "siliex-synth-moe");
         kv_u32(&mut buf, "qwen3moe.context_length", CTX as u32);
         kv_u32(&mut buf, "qwen3moe.embedding_length", EMBD as u32);
         kv_u32(&mut buf, "qwen3moe.block_count", N_LAYER as u32);
@@ -2054,7 +2054,7 @@ mod checks {
 
         let mut logits = Vec::new();
         for stacked in [true, false] {
-            let path = std::env::temp_dir().join(format!("vortex_moe_{stacked}.gguf"));
+            let path = std::env::temp_dir().join(format!("siliex_moe_{stacked}.gguf"));
             let path_s = path.to_string_lossy().into_owned();
             write_moe_test_gguf(&path_s, stacked);
             let gguf = GgufFile::open(&path_s).unwrap();
@@ -2078,7 +2078,7 @@ mod checks {
     #[test]
     fn test_continuous_batch_scheduler_four_slot_greedy_parity() {
         use crate::scheduler::{ContinuousBatchScheduler, SchedulerRequest};
-        let path = std::env::temp_dir().join("vortex_synth_scheduler_rs.gguf");
+        let path = std::env::temp_dir().join("siliex_synth_scheduler_rs.gguf");
         let path_s = path.to_string_lossy().into_owned();
         synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -2131,8 +2131,8 @@ mod checks {
 
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let target_path = dir.join(format!("vortex_spec_target_{pid}.gguf"));
-        let draft_path = dir.join(format!("vortex_spec_draft_{pid}.gguf"));
+        let target_path = dir.join(format!("siliex_spec_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("siliex_spec_draft_{pid}.gguf"));
         let target_s = target_path.to_string_lossy().into_owned();
         let draft_s = draft_path.to_string_lossy().into_owned();
         // The draft shares the target's weights but embeds with a different
@@ -2157,7 +2157,7 @@ mod checks {
         )
         .unwrap();
         if !standard.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
         let mut history = prompt.clone();
@@ -2231,8 +2231,8 @@ mod checks {
 
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let target_path = dir.join(format!("vortex_spec_rej_target_{pid}.gguf"));
-        let draft_path = dir.join(format!("vortex_spec_rej_draft_{pid}.gguf"));
+        let target_path = dir.join(format!("siliex_spec_rej_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("siliex_spec_rej_draft_{pid}.gguf"));
         let target_s = target_path.to_string_lossy().into_owned();
         let draft_s = draft_path.to_string_lossy().into_owned();
         synthetic_dense_gguf_impl(&target_s, DType::Q8_0, true, false, 64, 99);
@@ -2254,7 +2254,7 @@ mod checks {
         )
         .unwrap();
         if !standard.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
         let mut history = prompt.clone();
@@ -2324,7 +2324,7 @@ mod checks {
 
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let path = dir.join(format!("vortex_self_spec_{pid}.gguf"));
+        let path = dir.join(format!("siliex_self_spec_{pid}.gguf"));
         let path_s = path.to_string_lossy().into_owned();
         synthetic_dense_gguf(&path_s, DType::Q8_0, true);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -2343,7 +2343,7 @@ mod checks {
         )
         .unwrap();
         if !model.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
 
@@ -2412,8 +2412,8 @@ mod checks {
 
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let target_path = dir.join(format!("vortex_spec_st_target_{pid}.gguf"));
-        let draft_path = dir.join(format!("vortex_spec_st_draft_{pid}.gguf"));
+        let target_path = dir.join(format!("siliex_spec_st_target_{pid}.gguf"));
+        let draft_path = dir.join(format!("siliex_spec_st_draft_{pid}.gguf"));
         let target_s = target_path.to_string_lossy().into_owned();
         let draft_s = draft_path.to_string_lossy().into_owned();
         synthetic_dense_gguf_impl(&target_s, DType::Q8_0, true, false, 64, 99);
@@ -2435,7 +2435,7 @@ mod checks {
         )
         .unwrap();
         if !target.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
         let mut draft = Transformer::with_options(

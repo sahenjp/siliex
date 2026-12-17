@@ -1,13 +1,13 @@
-# vortex-llm
+# siliex
 
-`vortex-llm` runs dense and supported mixture-of-experts GGUF language models on CPU, CUDA, AMD HIP, or OpenCL. The Cargo dependency list is empty. GPU drivers load at runtime.
+`siliex` runs dense and supported mixture-of-experts GGUF language models on CPU, CUDA, AMD HIP, or OpenCL. The Cargo dependency list is empty. GPU drivers load at runtime.
 
 ## Quickstart
 
 Build with `cargo build --release`, then start the local server with a supported GGUF:
 
 ```sh
-./target/release/vortex-llm serve -m model.gguf --backend cpu \
+./target/release/siliex serve -m model.gguf --backend cpu \
   --image-model fast=builtin:512 --image-model quality=builtin:1536
 ```
 
@@ -15,7 +15,7 @@ Open `http://127.0.0.1:8080/` for streaming chat, image previews, model switchin
 
 ## Backends
 
-- **CUDA PTX 7.0.** Builds without the CUDA SDK. On `sm_80` and newer, eligible Q4_K, Q5_K, Q6_K, and Q8_0 projections use tiled FP16 Tensor Core MMA with optional split-K reduction for prefill batches of up to 512 tokens. For `Q4_K` and `Q6_K`, MMA accumulates in FP16 and periodically promotes partial sums to FP32. Set `VORTEX_CUDA_FP32_ACCUM=1` to accumulate in FP32 throughout. The GEMM epilogue fuses `SiLU(Gate) * Up`.
+- **CUDA PTX 7.0.** Builds without the CUDA SDK. On `sm_80` and newer, eligible Q4_K, Q5_K, Q6_K, and Q8_0 projections use tiled FP16 Tensor Core MMA with optional split-K reduction for prefill batches of up to 512 tokens. For `Q4_K` and `Q6_K`, MMA accumulates in FP16 and periodically promotes partial sums to FP32. Set `SILIEX_CUDA_FP32_ACCUM=1` to accumulate in FP32 throughout. The GEMM epilogue fuses `SiLU(Gate) * Up`.
   - **Attention and decode.** Causal FlashAttention processes queries in tiles of 32 for eligible FP16 KV caches. Q5_K also supports native Q8_1 integer dot-product kernels for decode and batched prefill when MMA is unavailable. Supported devices without Tensor Core prefill use quantized kernels. GPU-resident decode supports grouped-query attention and fuses per-head Q/K normalization, RoPE, and FP16 KV cache writes. Greedy decode can replay CUDA Graphs and copy only the selected token ID to the host.
   - **GPU-resident models.** Qwen3.5 hybrid layers support Gated DeltaNet with both fused and separate QKV, gate, beta, and alpha projections. GPT-2 runs on the GPU with LayerNorm, learned position embeddings, bias terms, GELU, and CUDA Graph replay.
 - **AMD HIP/ROCm.** Loads HIP and HIPRTC at runtime. It compiles quantized GEMV and batched projection kernels for the detected Wave32 RDNA or Wave64 CDNA device. Operations without a supported HIP kernel use the CPU backend.
@@ -50,7 +50,7 @@ cargo build --release
 cargo test --release
 ```
 
-The default build is portable. The executable is `target/release/vortex-llm`.
+The default build is portable. The executable is `target/release/siliex`.
 
 ```sh
 # Optimize for the current machine.
@@ -63,13 +63,13 @@ CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release
 ## Command line
 
 ```sh
-vortex=./target/release/vortex-llm
+siliex=./target/release/siliex
 model=qwen2.5-1.5b-instruct-q4_k_m.gguf
 
-"$vortex" info -m "$model"
-"$vortex" bench -m "$model" --pp 64 --tg 128 --backend auto -t 8
-"$vortex" run -m "$model" -p "Explain how a cache works." -n 128
-"$vortex" serve -m "$model" --host 127.0.0.1 --port 8080 --backend auto
+"$siliex" info -m "$model"
+"$siliex" bench -m "$model" --pp 64 --tg 128 --backend auto -t 8
+"$siliex" run -m "$model" -p "Explain how a cache works." -n 128
+"$siliex" serve -m "$model" --host 127.0.0.1 --port 8080 --backend auto
 ```
 
 The loader reads GGUF metadata and uses zero-copy tensor views over the memory-mapped file. RoPE handling includes `rope_freqs.weight`, linear scaling, and YaRN metadata. Gemma 2 supports alternating local and global attention, post-attention and post-feed-forward normalization, and logit softcapping. Gemma 3 uses separate RoPE settings for local and global attention.
@@ -77,10 +77,10 @@ The loader reads GGUF metadata and uses zero-copy tensor views over the memory-m
 Use `--ctx-size` (`-c`) to set the context length within the model's limit. The runtime budgets VRAM for weights, working buffers, and the KV cache. Use `--gpu-layers` (`-ngl`) with `auto`, `all`, or a layer count. With partial offload, the GPU processes the initial layers and the CPU processes the remaining layers.
 
 ```sh
-"$vortex" run -m "$model" -p 'Return a JSON object with an "answer" field.' --json -n 128
-"$vortex" run -m "$model" -p "Explain how a cache works." --self-spec 14 --temp 0
-"$vortex" run -m "$model" -p "Explain how a cache works." --draft-model draft.gguf --draft-max 4
-"$vortex" run -m "$model" -p "Explain how a cache works." --kv-dtype q8_0 --kv-budget 64
+"$siliex" run -m "$model" -p 'Return a JSON object with an "answer" field.' --json -n 128
+"$siliex" run -m "$model" -p "Explain how a cache works." --self-spec 14 --temp 0
+"$siliex" run -m "$model" -p "Explain how a cache works." --draft-model draft.gguf --draft-max 4
+"$siliex" run -m "$model" -p "Explain how a cache works." --kv-dtype q8_0 --kv-budget 64
 ```
 
 - `--json` uses a built-in JSON grammar to constrain decoding. Allow enough output tokens for the value to close.
@@ -109,10 +109,10 @@ Supported GGUF mixture-of-experts layouts use top-k routing. The hot-expert cach
 ### PHOTON and RecGen
 
 ```sh
-"$vortex" photon-convert -m "$model" -o model-photon.gguf \
+"$siliex" photon-convert -m "$model" -o model-photon.gguf \
   --chunk-size 4 --levels 2 --local-window 16
-"$vortex" info -m model-photon.gguf
-"$vortex" run -m model-photon.gguf -p "The capital of Japan is"
+"$siliex" info -m model-photon.gguf
+"$siliex" run -m model-photon.gguf -p "The capital of Japan is"
 ```
 
 The converter preserves the original tensors and adds PHOTON metadata and deterministic projection weights. The CLI reports the tensor and byte counts and the theoretical hierarchical reduction. Use `--no-recgen` to disable recursive generation during conversion.
@@ -122,7 +122,7 @@ The converter preserves the original tensors and adds PHOTON metadata and determ
 ### Image generation and VRAM partitions
 
 ```sh
-"$vortex" serve -m "$model" --backend cuda --max-batch 4 \
+"$siliex" serve -m "$model" --backend cuda --max-batch 4 \
   --vram-limit 7000 --image-vram-reserve 2048 \
   --image-model fast=builtin:512 --image-model quality=builtin:1536
 ```
@@ -133,7 +133,7 @@ Repeat `--image-model ID=PATH[:MiB]` to register an image model. The built-in mo
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /v1/images/generations` | Accepts a prompt, `model` ID or `"auto"`, and optional size, steps, and seed. Returns `data[0].b64_json` plus `vortex_report` with the selected model, switch, evictions, timing, VRAM usage, and a readable summary. |
+| `POST /v1/images/generations` | Accepts a prompt, `model` ID or `"auto"`, and optional size, steps, and seed. Returns `data[0].b64_json` plus `siliex_report` with the selected model, switch, evictions, timing, VRAM usage, and a readable summary. |
 | `GET /v1/images/models` | Lists registered models and their active and resident states. |
 | `POST /v1/images/models/select` | Accepts `{"model":"quality"}` and returns a switch report. |
 | `GET /v1/gpu/status` | Reports the VRAM partitions, image jobs, active image model, and LLM and PHOTON telemetry. |
@@ -146,18 +146,18 @@ The Playground streams chat with a token rate and first-token latency, sampling 
 
 | Variable | Effect |
 | --- | --- |
-| `VORTEX_CUDA_DEVICE` | Prefer a zero-based CUDA device index. |
-| `VORTEX_HIP_DEVICE` | Prefer a zero-based HIP device index. |
-| `VORTEX_OPENCL_DEVICE` | Prefer a zero-based OpenCL device index or a case-insensitive device-name substring. |
-| `VORTEX_CUDA_NO_MMA` | Set to disable CUDA Tensor Core kernels. |
-| `VORTEX_CUDA_FP32_ACCUM` | Set to `1` to force FP32 Tensor Core accumulation during CUDA MMA prefill. Unset to restore the default. |
-| `VORTEX_CUDA_NO_GRAPH` | Set to disable CUDA Graph capture and replay. |
+| `SILIEX_CUDA_DEVICE` | Prefer a zero-based CUDA device index. |
+| `SILIEX_HIP_DEVICE` | Prefer a zero-based HIP device index. |
+| `SILIEX_OPENCL_DEVICE` | Prefer a zero-based OpenCL device index or a case-insensitive device-name substring. |
+| `SILIEX_CUDA_NO_MMA` | Set to disable CUDA Tensor Core kernels. |
+| `SILIEX_CUDA_FP32_ACCUM` | Set to `1` to force FP32 Tensor Core accumulation during CUDA MMA prefill. Unset to restore the default. |
+| `SILIEX_CUDA_NO_GRAPH` | Set to disable CUDA Graph capture and replay. |
 
 ## Multi-model benchmarks
 
 Throughput is in tokens per second on Linux x86-64 with an NVIDIA GeForce RTX 3070 and an AMD Ryzen 7 5700X. CPU benchmarks use eight threads. `pp64` and `pp512` measure prompt processing, and `tg128` measures generation of 128 tokens. Where shown, `ctx64` and `ctx512` indicate the number of tokens in the KV cache when generation starts.
 
-| Model | Device | Measurements | vortex-llm | llama.cpp |
+| Model | Device | Measurements | siliex | llama.cpp |
 | --- | --- | --- | ---: | ---: |
 | Qwen2.5-1.5B-Instruct Q4_K_M | GPU (CUDA / Vulkan) | pp64 / pp512 / tg128 (ctx64) / tg128 (ctx512) | 7,895 / 11,666 / 326 / 294 | 5,207 / 9,519 / 268 / 248 |
 | Qwen2.5-1.5B-Instruct Q4_K_M | CPU (8 threads) | pp64 / pp512 / tg128 | 228.41 / 236.15 / 34.67 | 153.6 / 178.6 / 33.71 |
@@ -169,20 +169,20 @@ Throughput is in tokens per second on Linux x86-64 with an NVIDIA GeForce RTX 30
 | PLaMo-3 0.8B Q4_K_M | GPU | pp64 / tg128 | 15,647 / 586.5 | 12,571 / 432.9 |
 | GPT-2 310M Q8_0 | GPU | pp64 / tg128 | 19,656 / 697.0 | 11,896 / 284.5 |
 
-An earlier run measured Llama-3.2-1B-Instruct Q4_K_M with `pp64 / tg128`. The vortex-llm figures are medians of three runs with a 64-token prefix for decode. The llama.cpp figures are means of three runs on build 12359 (`b1b770d90d`) with an empty KV cache at the start of decode.
+An earlier run measured Llama-3.2-1B-Instruct Q4_K_M with `pp64 / tg128`. The siliex figures are medians of three runs with a 64-token prefix for decode. The llama.cpp figures are means of three runs on build 12359 (`b1b770d90d`) with an empty KV cache at the start of decode.
 
-| Device | vortex-llm | llama.cpp |
+| Device | siliex | llama.cpp |
 | --- | ---: | ---: |
 | GPU (CUDA / Vulkan) | 10,030.32 / 394.02 | 7,563.86 / 363.22 |
 | CPU (8 threads) | 318.34 / 41.71 | 304.20 / 41.95 |
 
 That earlier run also measured Candle 0.11.1 on Qwen2.5-1.5B-Instruct Q4_K_M at 170.53 / 19.62 tokens per second (`pp64 / tg128`, CPU with eight threads).
 
-Use the same GGUF file for both engines. The commands below reproduce the earlier benchmark workloads. To exercise a 512-token prompt in vortex-llm, set `--pp 512`. To time llama.cpp generation after a 64- or 512-token prefix, use `-p 0 -n 128 -d 64` or `-p 0 -n 128 -d 512`.
+Use the same GGUF file for both engines. The commands below reproduce the earlier benchmark workloads. To exercise a 512-token prompt in siliex, set `--pp 512`. To time llama.cpp generation after a 64- or 512-token prefix, use `-p 0 -n 128 -d 64` or `-p 0 -n 128 -d 512`.
 
 ```sh
 for backend in cuda cpu; do
-  "$vortex" bench -m "$model" --pp 64 --tg 128 --backend "$backend" -t 8
+  "$siliex" bench -m "$model" --pp 64 --tg 128 --backend "$backend" -t 8
 done
 
 llama-bench -m "$model" -p 64 -n 128 -t 8 -ngl 99 -r 3

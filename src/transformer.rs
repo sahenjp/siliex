@@ -11,7 +11,7 @@ use crate::quant::*;
 use crate::sampler::Sampler;
 use crate::types::{
     DType, FfnActivation, KvDtype, ModelArch, ModelConfig, MoeRouting, NormKind, PosEmbKind,
-    Result, RopeScalingType, SampleParams, TensorMeta, TensorView, VortexError,
+    Result, RopeScalingType, SampleParams, TensorMeta, TensorView, SiliexError,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -172,7 +172,7 @@ fn load_moe_layer(
         return Ok(None);
     };
     if n_expert == 0 || expert_ff == 0 {
-        return Err(VortexError(format!("incomplete MoE metadata for {prefix}")));
+        return Err(SiliexError(format!("incomplete MoE metadata for {prefix}")));
     }
     let gate_s = gguf.tensor_view_optional(&(prefix.to_string() + "ffn_gate_exps.weight"));
     let up_s = gguf.tensor_view_optional(&(prefix.to_string() + "ffn_up_exps.weight"));
@@ -1063,16 +1063,16 @@ impl Transformer {
                 && !(0..config.n_layer).all(|l| config.is_recurrent(l)))
             || config.context_length == 0
         {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "invalid or incomplete model configuration".into(),
             ));
         }
         if options.context_size == Some(0) {
-            return Err(VortexError("context size must be positive".into()));
+            return Err(SiliexError("context size must be positive".into()));
         }
         if let GpuLayers::Count(n) = options.gpu_layers {
             if n > config.n_layer {
-                return Err(VortexError(format!(
+                return Err(SiliexError(format!(
                     "GPU layer count must be in 0..={}",
                     config.n_layer
                 )));
@@ -1089,7 +1089,7 @@ impl Transformer {
         let load_vec = |name: &str, required: bool| -> Result<Vec<f32>> {
             let Some(meta) = gguf.tensor_meta(name) else {
                 return if required {
-                    Err(VortexError(format!("missing tensor: {name}")))
+                    Err(SiliexError(format!("missing tensor: {name}")))
                 } else {
                     Ok(Vec::new())
                 };
@@ -1413,7 +1413,7 @@ impl Transformer {
                 || options.photon_compact
                 || photon::extract_photon_config(gguf).is_some())
         {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "PHOTON requires the standard attention cache".into(),
             ));
         }
@@ -1421,7 +1421,7 @@ impl Transformer {
             Some(config_photon) => {
                 options.photon_compact = true;
                 let weights = photon::extract_photon_weights(gguf, &config_photon, config.n_embd)
-                    .map_err(VortexError)?;
+                    .map_err(SiliexError)?;
                 Some((config_photon, Arc::new(weights)))
             }
             None if options.photon || options.photon_compact => {
@@ -1547,14 +1547,14 @@ impl Transformer {
         if kv.photon.is_none() {
             kv.photon = Some(
                 PhotonHierarchicalState::with_shared_weights(*config, hidden.len(), Arc::clone(weights))
-                    .map_err(VortexError)?,
+                    .map_err(SiliexError)?,
             );
         }
         if let Some(state) = &mut kv.photon {
             if config.recgen_enabled && !kv.photon_prefill {
-                state.step_recgen(hidden).map_err(VortexError)?;
+                state.step_recgen(hidden).map_err(SiliexError)?;
             } else {
-                state.ingest_hidden(hidden).map_err(VortexError)?;
+                state.ingest_hidden(hidden).map_err(SiliexError)?;
             }
             *stats = state.stats();
             stats.dense_tokens = kv.len();
@@ -1712,7 +1712,7 @@ impl Transformer {
             .cuda_mut()
             .map(|cuda| {
                 cuda.bind_worker_context().ok_or_else(|| {
-                    VortexError("could not bind CUDA context to inference worker".into())
+                    SiliexError("could not bind CUDA context to inference worker".into())
                 })
             })
             .transpose()
@@ -1738,43 +1738,43 @@ impl Transformer {
         }
         if self.gpu_resident_usable(pos, kv) {
             if !self.forward_gpu_resident(token, pos, kv, true)? {
-                return Err(VortexError("CUDA resident forward failed".into()));
+                return Err(SiliexError("CUDA resident forward failed".into()));
             }
             let cuda = self
                 .backend
                 .cuda_mut()
-                .ok_or_else(|| VortexError("CUDA backend is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("CUDA backend is unavailable".into()))?;
             let res = self
                 .gpu_res
                 .as_ref()
-                .ok_or_else(|| VortexError("CUDA resident state is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("CUDA resident state is unavailable".into()))?;
             if res.output_w == 0 {
                 if !cuda.finish_logits(&mut self.x, res.x) {
-                    return Err(VortexError("CUDA hidden-state readback failed".into()));
+                    return Err(SiliexError("CUDA hidden-state readback failed".into()));
                 }
                 self.run_layer_range(token, pos, kv, res.layers.len(), self.config.n_layer)?;
             } else if !cuda.finish_logits(&mut self.logits, res.logits) {
-                return Err(VortexError("CUDA GPU-resident logits copy failed".into()));
+                return Err(SiliexError("CUDA GPU-resident logits copy failed".into()));
             }
         } else if self.opencl_resident_usable(pos, kv) {
             if !self.forward_opencl_resident(token, pos, kv, true)? {
-                return Err(VortexError("OpenCL resident forward failed".into()));
+                return Err(SiliexError("OpenCL resident forward failed".into()));
             }
             let ocl = self
                 .backend
                 .opencl_mut()
-                .ok_or_else(|| VortexError("OpenCL backend is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("OpenCL backend is unavailable".into()))?;
             let res = self
                 .ocl_res
                 .as_ref()
-                .ok_or_else(|| VortexError("OpenCL resident state is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("OpenCL resident state is unavailable".into()))?;
             if res.output_w == 0 {
                 if !ocl.finish_logits(&mut self.x, res.x) {
-                    return Err(VortexError("OpenCL hidden-state readback failed".into()));
+                    return Err(SiliexError("OpenCL hidden-state readback failed".into()));
                 }
                 self.run_layer_range(token, pos, kv, res.layers.len(), self.config.n_layer)?;
             } else if !ocl.finish_logits(&mut self.logits, res.logits) {
-                return Err(VortexError("OpenCL GPU-resident logits copy failed".into()));
+                return Err(SiliexError("OpenCL GPU-resident logits copy failed".into()));
             }
         } else {
             self.embed_token_into_hidden(token, pos)?;
@@ -1815,7 +1815,7 @@ impl Transformer {
             return Ok(());
         }
         if pos >= kv.max_seq() || pos > kv.len() {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "recurrent cache position {pos} is outside the available prefix or context"
             )));
         }
@@ -1903,10 +1903,10 @@ impl Transformer {
             let res = self
                 .gpu_res
                 .as_ref()
-                .ok_or_else(|| VortexError("CUDA resident state is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("CUDA resident state is unavailable".into()))?;
             self.backend
                 .cuda_mut()
-                .ok_or_else(|| VortexError("CUDA backend is unavailable".into()))?
+                .ok_or_else(|| SiliexError("CUDA backend is unavailable".into()))?
                 .evict_kv(
                     res.cache_for(kv),
                     res.layers.len() * nx,
@@ -1919,10 +1919,10 @@ impl Transformer {
             let res = self
                 .ocl_res
                 .as_ref()
-                .ok_or_else(|| VortexError("OpenCL resident state is unavailable".into()))?;
+                .ok_or_else(|| SiliexError("OpenCL resident state is unavailable".into()))?;
             self.backend
                 .opencl_mut()
-                .ok_or_else(|| VortexError("OpenCL backend is unavailable".into()))?
+                .ok_or_else(|| SiliexError("OpenCL backend is unavailable".into()))?
                 .evict_kv(
                     [res.k_cache, res.v_cache],
                     res.layers.len() * nx,
@@ -1935,7 +1935,7 @@ impl Transformer {
             true
         };
         if !ok {
-            return Err(VortexError("device KV eviction failed".into()));
+            return Err(SiliexError("device KV eviction failed".into()));
         }
         Ok(())
     }
@@ -1974,7 +1974,7 @@ impl Transformer {
         start_layer: usize,
     ) -> Result<&[f32]> {
         if hidden_in.len() != self.config.n_embd {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "hidden state length mismatch: got {}, expected {}",
                 hidden_in.len(),
                 self.config.n_embd
@@ -2014,7 +2014,7 @@ impl Transformer {
 
     fn prefill_inner(&mut self, tokens: &[u32], kv: &mut KvCache) -> Result<()> {
         if tokens.is_empty() {
-            return Err(VortexError("empty prompt tokens".into()));
+            return Err(SiliexError("empty prompt tokens".into()));
         }
         self.prepare_resident_cache(kv)?;
         let start = kv.prefix_match_len(tokens).min(tokens.len() - 1);
@@ -2105,16 +2105,16 @@ impl Transformer {
                         ocl.finish_queue();
                         ocl.profile_prefill(false);
                     }
-                    return Err(VortexError("OpenCL GPU-resident prefill launch failed".into()));
+                    return Err(SiliexError("OpenCL GPU-resident prefill launch failed".into()));
                 }
                 offset = end;
             }
             let copied = {
                 let Some(ocl) = self.backend.opencl_mut() else {
-                    return Err(VortexError("OpenCL backend disappeared".into()));
+                    return Err(SiliexError("OpenCL backend disappeared".into()));
                 };
                 let Some(res) = self.ocl_res.as_ref() else {
-                    return Err(VortexError("OpenCL resident state disappeared".into()));
+                    return Err(SiliexError("OpenCL resident state disappeared".into()));
                 };
                 let copied = ocl.finish_logits(&mut self.logits, res.logits);
                 ocl.profile_prefill(false);
@@ -2126,7 +2126,7 @@ impl Transformer {
                 }
                 return Ok(());
             }
-            return Err(VortexError("OpenCL GPU-resident logits copy failed".into()));
+            return Err(SiliexError("OpenCL GPU-resident logits copy failed".into()));
         }
         if self.gpu_resident_usable(end_pos - 1, kv) {
             let capacity = self
@@ -2149,7 +2149,7 @@ impl Transformer {
                     self.forward_gpu_resident(tokens[offset], pos, kv, last)?
                 };
                 if !ok {
-                    return Err(VortexError(
+                    return Err(SiliexError(
                         "CUDA GPU-resident prefill launch failed".into(),
                     ));
                 }
@@ -2158,13 +2158,13 @@ impl Transformer {
             let cuda = self
                 .backend
                 .cuda_mut()
-                .ok_or_else(|| VortexError("CUDA backend disappeared".into()))?;
+                .ok_or_else(|| SiliexError("CUDA backend disappeared".into()))?;
             let res = self
                 .gpu_res
                 .as_ref()
-                .ok_or_else(|| VortexError("CUDA resident state disappeared".into()))?;
+                .ok_or_else(|| SiliexError("CUDA resident state disappeared".into()))?;
             if !cuda.finish_logits(&mut self.logits, res.logits) {
-                return Err(VortexError("CUDA GPU-resident logits copy failed".into()));
+                return Err(SiliexError("CUDA GPU-resident logits copy failed".into()));
             }
             for v in &mut self.logits {
                 if !v.is_finite() {
@@ -2723,7 +2723,7 @@ impl Transformer {
             return Ok(());
         }
         if pos > kv.len() {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "recurrent cache position {pos} is outside the available prefix"
             )));
         }
@@ -3659,7 +3659,7 @@ impl Transformer {
         {
             return true;
         }
-        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+        if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
             eprintln!("[spec-verify] ensure_spec_batch reallocating rows={rows} entry_cap={entry_cap}");
         }
         let Some(cuda) = self.backend.cuda_mut() else {
@@ -4079,7 +4079,7 @@ impl Transformer {
         }
         if failed {
             if !self.rollback_hybrid_verify(kv, start, hybrid) {
-                return Err(VortexError("CUDA recurrent rollback failed".into()));
+                return Err(SiliexError("CUDA recurrent rollback failed".into()));
             }
             return Ok(None);
         }
@@ -4113,7 +4113,7 @@ impl Transformer {
         let rows = tokens.len();
         let vocab = self.config.vocab_size;
         let entry_cap = penalty.map_or(0, |penalty| penalty.entry_cap(vocab));
-        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+        if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
             let current = self.gpu_res.as_ref().and_then(|res| res.spec.as_ref())
                 .map(|spec| (spec.rows, spec.entry_cap, spec.logits));
             eprintln!(
@@ -4138,7 +4138,7 @@ impl Transformer {
         let cache = self
             .gpu_res
             .as_ref()
-            .ok_or_else(|| VortexError("CUDA resident state is unavailable".into()))?
+            .ok_or_else(|| SiliexError("CUDA resident state is unavailable".into()))?
             .cache_for(kv);
         if hybrid {
             if !self.snapshot_hybrid_delta() {
@@ -4191,7 +4191,7 @@ impl Transformer {
                 CudaBatchAttention::Decode { steps: device_steps }
             };
             let mut ok = self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::All, true)?;
-            if !ok && std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+            if !ok && std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
                 eprintln!("[spec-verify] enqueue_cuda_batch returned false (rows={rows}, hybrid={hybrid})");
             }
             let Some(cuda) = self.backend.cuda_mut() else {
@@ -4282,10 +4282,10 @@ impl Transformer {
                     Ok(Some(result))
                 }
                 None => {
-                    if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+                    if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
                         eprintln!("[spec-verify] batch aborted (greedy={greedy}, rows={rows})");
                     }
-                    Err(VortexError("CUDA speculative verify launch failed".into()))
+                    Err(SiliexError("CUDA speculative verify launch failed".into()))
                 }
             }
         }
@@ -4298,14 +4298,14 @@ impl Transformer {
         let mut budget = ocl.available_vram();
         let max_alloc = ocl.max_alloc_bytes();
         while let Some(plan) = self.resident_plan(true, budget, max_alloc) {
-            if std::env::var_os("VORTEX_OPENCL_DEBUG").is_some() {
+            if std::env::var_os("SILIEX_OPENCL_DEBUG").is_some() {
                 eprintln!("[opencl] resident plan layers={}/{} context={} bytes={} output={}", plan.layers, self.config.n_layer, plan.context, plan.bytes, plan.device_output);
             }
             if let Some(res) = self.build_opencl_resident(plan) {
                 self.ocl_res = Some(res);
                 return;
             }
-            if std::env::var_os("VORTEX_OPENCL_DEBUG").is_some() {
+            if std::env::var_os("SILIEX_OPENCL_DEBUG").is_some() {
                 eprintln!("[opencl] resident build failed");
             }
             if let Some(backend) = self.backend.opencl_mut() {
@@ -4512,7 +4512,7 @@ impl Transformer {
         let neox = cfg.arch.uses_neox_rope();
         let scale = 1.0 / (hd as f32).sqrt();
         let host_embed = self.ocl_res.as_ref().is_some_and(|res| res.tok_embd == 0)
-            || std::env::var_os("VORTEX_OCL_HOST_EMBED").is_some();
+            || std::env::var_os("SILIEX_OCL_HOST_EMBED").is_some();
         let mut host_x = Vec::new();
         if host_embed {
             host_x.resize(batch * n_embd, 0.0);
@@ -4579,7 +4579,7 @@ impl Transformer {
             } else {
                 let [wq, wk, wv] = lw
                     .split_qkv()
-                    .ok_or_else(|| VortexError("missing QKV projection weights".into()))?;
+                    .ok_or_else(|| SiliexError("missing QKV projection weights".into()))?;
                 (batch == 1)
                     .then(|| {
                         ocl.project_qkv_k(
@@ -4661,7 +4661,7 @@ impl Transformer {
                 let wg = lw
                     .ffn_gate
                     .as_ref()
-                    .ok_or_else(|| VortexError("missing FFN gate weights".into()))?;
+                    .ok_or_else(|| SiliexError("missing FFN gate weights".into()))?;
                 ocl.project(
                     res.hb,
                     gl.ffn_gate,
@@ -4680,7 +4680,7 @@ impl Transformer {
                 let wg = lw
                     .ffn_gate
                     .as_ref()
-                    .ok_or_else(|| VortexError("missing FFN gate weights".into()))?;
+                    .ok_or_else(|| SiliexError("missing FFN gate weights".into()))?;
                 project(res.hb, gl.ffn_gate, wg, res.xb, 0, 0)
                     && project(res.hb2, gl.ffn_up, &lw.ffn_up, res.xb, gl.ffn_up_bias, 0)
             };
@@ -5071,7 +5071,7 @@ impl Transformer {
                 || embedding.token.cols() != total
                 || embedding.norm.len() != width
             {
-                return Err(VortexError("invalid per-layer embedding dimensions".into()));
+                return Err(SiliexError("invalid per-layer embedding dimensions".into()));
             }
             let mut input = vec![0.0; total];
             lookup_row(&embedding.token, token as usize, &mut input)?;
@@ -5231,7 +5231,7 @@ impl Transformer {
                 let mut gate = project_cpu(&mut self.backend, &embedding.gate, &self.x, &[])?;
                 let width = cfg.layer_embedding_dim;
                 if gate.len() != width {
-                    return Err(VortexError("invalid per-layer embedding gate".into()));
+                    return Err(SiliexError("invalid per-layer embedding gate".into()));
                 }
                 gelu_tanh(&mut gate);
                 for (g, value) in gate
@@ -5813,7 +5813,7 @@ impl Transformer {
         output_offset: usize,
     ) -> Result<()> {
         if tokens.iter().any(|&t| t as usize >= self.tok_embd.rows()) {
-            return Err(VortexError("token is outside the vocabulary".into()));
+            return Err(SiliexError("token is outside the vocabulary".into()));
         }
         let mut steps = [CudaDecodeStep::default(); 16];
         for (((kv, &pos), &token), step) in kvs.iter_mut().zip(positions).zip(tokens).zip(&mut steps) {
@@ -5822,7 +5822,7 @@ impl Transformer {
                 self.evict_resident_slot(kv, victim)?;
             }
             let cache = self.gpu_res.as_ref().and_then(|res| res.slot_cache(kv))
-                .ok_or_else(|| VortexError("CUDA decode slot was released".into()))?;
+                .ok_or_else(|| SiliexError("CUDA decode slot was released".into()))?;
             *step = CudaDecodeStep { token, pos: pos as u32, cache };
         }
         let padded = tokens.len().next_multiple_of(4);
@@ -5830,11 +5830,11 @@ impl Transformer {
             steps[i] = steps[i % tokens.len()];
         }
         let res = self.gpu_res.as_ref()
-            .ok_or_else(|| VortexError("CUDA batch resident storage disappeared".into()))?;
+            .ok_or_else(|| SiliexError("CUDA batch resident storage disappeared".into()))?;
         let batch = res.decode_batch.as_ref()
-            .ok_or_else(|| VortexError("CUDA batch KV storage disappeared".into()))?;
+            .ok_or_else(|| SiliexError("CUDA batch KV storage disappeared".into()))?;
         let cuda = self.backend.cuda()
-            .ok_or_else(|| VortexError("CUDA backend disappeared".into()))?;
+            .ok_or_else(|| SiliexError("CUDA backend disappeared".into()))?;
         let step_bytes = unsafe {
             // All record fields are initialized and the ABI has no padding.
             std::slice::from_raw_parts(steps.as_ptr().cast(), padded * std::mem::size_of::<CudaDecodeStep>())
@@ -5861,7 +5861,7 @@ impl Transformer {
         };
         if !finished {
             cuda.synchronize();
-            return Err(VortexError("CUDA batch decode failed".into()));
+            return Err(SiliexError("CUDA batch decode failed".into()));
         }
         for (kv, step) in kvs.iter_mut().zip(steps) {
             kv.record_token(step.pos as usize, step.token);
@@ -5932,7 +5932,7 @@ impl Transformer {
     fn validate_decode_batch(tokens: &[u32], positions: &[usize], kvs: &[&mut KvCache]) -> Result<()> {
         let batch = tokens.len();
         if batch == 0 || batch > 16 || positions.len() != batch || kvs.len() != batch {
-            return Err(VortexError("invalid batched decode shape".into()));
+            return Err(SiliexError("invalid batched decode shape".into()));
         }
         Ok(())
     }
@@ -6226,16 +6226,16 @@ impl<'a> SpeculativeDecoder<'a> {
         dtype: KvDtype,
     ) -> Result<Self> {
         if max_draft == 0 {
-            return Err(VortexError("draft length must be positive".into()));
+            return Err(SiliexError("draft length must be positive".into()));
         }
         let vocab = target.config.vocab_size;
         if vocab == 0 || draft.config.vocab_size != vocab {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "draft and target vocabulary sizes differ".into(),
             ));
         }
         if target.photon.is_some() || draft.photon.is_some() {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "draft decoding requires dense KV caches without PHOTON".into(),
             ));
         }
@@ -6255,7 +6255,7 @@ impl<'a> SpeculativeDecoder<'a> {
         let gpu_draft = greedy
             && draft.backend.cuda().is_some()
             && draft.gpu_res.as_ref().is_some_and(|res| res.output_w != 0);
-        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+        if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
             eprintln!(
                 "[spec-probe] gpu_verify={gpu_verify} gpu_draft={gpu_draft} max_seq={} rope_max={} capacity={}",
                 target_kv.max_seq(),
@@ -6490,7 +6490,7 @@ impl<'a> SpeculativeDecoder<'a> {
         Ok(self.sampler.penalties.sample(&mut logits, &self.history))
     }
 
-    /// VORTEX_SPEC_DEBUG=2 differential: the exact sequential single-path
+    /// SILIEX_SPEC_DEBUG=2 differential: the exact sequential single-path
     /// verification (the kernels a standard greedy run would use) against the
     /// batched verify pass, printing per-row argmax, top-2 margins, and the
     /// maximum raw-logit deviation. Device state is rolled back afterwards so
@@ -6505,7 +6505,7 @@ impl<'a> SpeculativeDecoder<'a> {
         let hybrid = self.target.config.specialized_cpu();
         if hybrid && !self.target.snapshot_hybrid_delta() {
             self.finished = true;
-            return Err(VortexError("CUDA target recurrent snapshot failed".into()));
+            return Err(SiliexError("CUDA target recurrent snapshot failed".into()));
         }
         let top2 = |logits: &[f32]| -> (u32, f32, f32) {
             let mut top = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -6562,7 +6562,7 @@ impl<'a> SpeculativeDecoder<'a> {
         let single_state = read_state(&self.target);
         if hybrid && !self.target.restore_hybrid_delta() {
             self.finished = true;
-            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+            return Err(SiliexError("CUDA target recurrent rollback failed".into()));
         }
         self.target_kv.truncate(start);
         // The greedy device path: sequential single-step verification with
@@ -6587,7 +6587,7 @@ impl<'a> SpeculativeDecoder<'a> {
         }
         if hybrid && !self.target.restore_hybrid_delta() {
             self.finished = true;
-            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+            return Err(SiliexError("CUDA target recurrent rollback failed".into()));
         }
         self.target_kv.truncate(start);
         let batched = match self
@@ -6599,7 +6599,7 @@ impl<'a> SpeculativeDecoder<'a> {
                 eprintln!("[spec2] batched verification unavailable");
                 if hybrid && !self.target.restore_hybrid_delta() {
                     self.finished = true;
-                    return Err(VortexError("CUDA target recurrent rollback failed".into()));
+                    return Err(SiliexError("CUDA target recurrent rollback failed".into()));
                 }
                 self.target_kv.truncate(start);
                 return Ok(());
@@ -6643,7 +6643,7 @@ impl<'a> SpeculativeDecoder<'a> {
         }
         if hybrid && !self.target.restore_hybrid_delta() {
             self.finished = true;
-            return Err(VortexError("CUDA target recurrent rollback failed".into()));
+            return Err(SiliexError("CUDA target recurrent rollback failed".into()));
         }
         self.target_kv.truncate(start);
         Ok(())
@@ -6657,7 +6657,7 @@ impl<'a> SpeculativeDecoder<'a> {
         is_stop: &impl Fn(u32) -> bool,
     ) -> Result<(usize, Option<u32>)> {
         let stochastic = !self.greedy;
-        let timing = std::env::var_os("VORTEX_SPEC_DEBUG").is_some();
+        let timing = std::env::var_os("SILIEX_SPEC_DEBUG").is_some();
         let t_draft_start = timing.then(std::time::Instant::now);
         if stochastic {
             self.draft_probs.resize_with(count, Vec::new);
@@ -6668,7 +6668,7 @@ impl<'a> SpeculativeDecoder<'a> {
         let draft_hybrid = self.draft.config.specialized_cpu() && self.gpu_draft;
         if draft_hybrid && !self.draft.snapshot_hybrid_delta() {
             self.finished = true;
-            return Err(VortexError("CUDA draft recurrent snapshot failed".into()));
+            return Err(SiliexError("CUDA draft recurrent snapshot failed".into()));
         }
         // Draft the proposal chain. Each proposal feeds the next draft
         // forward; a final forward keeps the draft cache complete when the
@@ -6711,7 +6711,7 @@ impl<'a> SpeculativeDecoder<'a> {
                         .forward_gpu_resident(feed, at, &mut self.draft_kv, false)?
                     {
                         self.finished = true;
-                        return Err(VortexError("CUDA draft forward failed".into()));
+                        return Err(SiliexError("CUDA draft forward failed".into()));
                     }
                 } else {
                     self.draft
@@ -6743,7 +6743,7 @@ impl<'a> SpeculativeDecoder<'a> {
         let windows: Vec<&[u32]> = (0..rows)
             .map(|j| &full[..(base + j).min(full.len())])
             .collect();
-        if std::env::var("VORTEX_SPEC_DEBUG").as_deref() == Ok("2") {
+        if std::env::var("SILIEX_SPEC_DEBUG").as_deref() == Ok("2") {
             self.spec_debug_differential(&batch, start, &windows)?;
         }
         let gpu_pen = self.penalty.as_ref().filter(|_| self.greedy);
@@ -6761,7 +6761,7 @@ impl<'a> SpeculativeDecoder<'a> {
         .inspect_err(|_| self.finished = true)?
         .ok_or_else(|| {
             self.finished = true;
-            VortexError("CUDA speculative verification unavailable".into())
+            SiliexError("CUDA speculative verification unavailable".into())
         })?;
 
         let (mut accepted, mut next) = (0, None);
@@ -6862,7 +6862,7 @@ impl<'a> SpeculativeDecoder<'a> {
                 if !restored {
                     if !self.target.restore_hybrid_delta() {
                         self.finished = true;
-                        return Err(VortexError(
+                        return Err(SiliexError(
                             "CUDA recurrent state rollback failed".into(),
                         ));
                     }
@@ -6878,7 +6878,7 @@ impl<'a> SpeculativeDecoder<'a> {
                                 usize::MAX,
                             )? {
                                 self.finished = true;
-                                return Err(VortexError(
+                                return Err(SiliexError(
                                     "CUDA recurrent replay failed".into(),
                                 ));
                             }
@@ -6906,7 +6906,7 @@ impl<'a> SpeculativeDecoder<'a> {
                             )?
                         {
                             self.finished = true;
-                            return Err(VortexError("CUDA recurrent replay failed".into()));
+                            return Err(SiliexError("CUDA recurrent replay failed".into()));
                         }
                     }
                 }
@@ -6914,7 +6914,7 @@ impl<'a> SpeculativeDecoder<'a> {
             if draft_hybrid {
                 if !self.draft.restore_hybrid_delta() {
                     self.finished = true;
-                    return Err(VortexError(
+                    return Err(SiliexError(
                         "CUDA draft recurrent rollback failed".into(),
                     ));
                 }
@@ -6924,7 +6924,7 @@ impl<'a> SpeculativeDecoder<'a> {
                         .forward_gpu_resident(token, pos - 1, &mut self.draft_kv, false)?
                     {
                         self.finished = true;
-                        return Err(VortexError("CUDA draft replay failed".into()));
+                        return Err(SiliexError("CUDA draft replay failed".into()));
                     }
                 }
                 for i in 0..accepted {
@@ -6935,12 +6935,12 @@ impl<'a> SpeculativeDecoder<'a> {
                         false,
                     )? {
                         self.finished = true;
-                        return Err(VortexError("CUDA draft replay failed".into()));
+                        return Err(SiliexError("CUDA draft replay failed".into()));
                     }
                 }
             }
         }
-        if std::env::var_os("VORTEX_SPEC_DEBUG").is_some() {
+        if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
             eprintln!(
                 "[spec] pos={pos} proposals={proposals} accepted={accepted} drafts={:?} next={next:?}",
                 &self.output[..proposals]
@@ -7295,7 +7295,7 @@ impl SelfSpeculativeDecoder {
         for i in 0..k {
             let draft = model
                 .forward_gpu_resident_layers_argmax(cur, start_pos + i, kv, self.draft_layers)?
-                .ok_or_else(|| VortexError("CUDA LayerSkip draft step failed".into()))?;
+                .ok_or_else(|| SiliexError("CUDA LayerSkip draft step failed".into()))?;
             drafts.push(draft);
             cur = draft;
         }
@@ -7320,7 +7320,7 @@ impl SelfSpeculativeDecoder {
         } else {
             model.cuda_spec_verify(&batch, start_pos, kv, greedy_ids, gpu_pen, &windows)?
         }
-        .ok_or_else(|| VortexError("CUDA LayerSkip verify failed".into()))?;
+        .ok_or_else(|| SiliexError("CUDA LayerSkip verify failed".into()))?;
         let mut accepted = Vec::with_capacity(k + 1);
         let mut n_acc = 0;
         match verify {
@@ -7644,7 +7644,7 @@ fn opt(v: &[f32]) -> Option<&[f32]> {
 
 fn lookup_row(w: &TensorView, idx: usize, dst: &mut [f32]) -> Result<()> {
     if idx >= w.rows() {
-        return Err(VortexError("embedding index out of bounds".into()));
+        return Err(SiliexError("embedding index out of bounds".into()));
     }
     let rb = w.row_bytes();
     let start = idx * rb;
@@ -7711,7 +7711,7 @@ fn project_qkv_batch(
     } else {
         let [wq, wk, wv] = lw
             .split_qkv()
-            .ok_or_else(|| VortexError("missing QKV projection weights".into()))?;
+            .ok_or_else(|| SiliexError("missing QKV projection weights".into()))?;
         project_batch_multi(
             backend,
             xmat,
@@ -7845,7 +7845,7 @@ fn project_qkv(
     } else {
         let [wq, wk, wv] = lw
             .split_qkv()
-            .ok_or_else(|| VortexError("missing QKV projection weights".into()))?;
+            .ok_or_else(|| SiliexError("missing QKV projection weights".into()))?;
         backend.matmul_vec_multi(
             xb,
             &mut [
@@ -7952,7 +7952,7 @@ fn project_cpu(
     bias: &[f32],
 ) -> Result<Vec<f32>> {
     if (!bias.is_empty() && bias.len() != w.rows()) || w.cols() != x.len() {
-        return Err(VortexError(format!(
+        return Err(SiliexError(format!(
             "invalid projection dimensions for {}",
             w.meta.name
         )));
@@ -8072,7 +8072,7 @@ fn cpu_moe(
         sanitize_logits(&mut logits, cfg.router_logit_softcapping);
     }
     if logits.len() != moe.experts.len() {
-        return Err(VortexError(
+        return Err(SiliexError(
             "MoE router width differs from expert count".into(),
         ));
     }
@@ -8090,7 +8090,7 @@ fn cpu_moe(
         let gate = if w.fused_gate_up {
             let mut merged = project_cpu(backend, &expert.gate, x, &[])?;
             if merged.len() != 2 * width {
-                return Err(VortexError("invalid fused expert projection".into()));
+                return Err(SiliexError("invalid fused expert projection".into()));
             }
             let up = merged.split_off(width);
             activate_ffn(cfg.ffn_activation, &mut merged, Some(&up));
@@ -8155,7 +8155,7 @@ fn cpu_ffn(
             .ffn_gate_bias;
         let mut hidden = project_cpu(backend, gate, x, bias)?;
         if hidden.len() != up.len() {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "mismatched gate and up projections for {}",
                 gate.meta.name
             )));
@@ -8244,7 +8244,7 @@ fn cpu_attention(
         || key_heads > kv.n_head_kv()
         || cpu.cache_layer >= kv.n_layer()
     {
-        return Err(VortexError(format!(
+        return Err(SiliexError(format!(
             "invalid attention or cache dimensions at layer {index}"
         )));
     }
@@ -8255,7 +8255,7 @@ fn cpu_attention(
             let w = layer
                 .wqkv
                 .as_ref()
-                .ok_or_else(|| VortexError("missing shared-KV query projection".into()))?;
+                .ok_or_else(|| SiliexError("missing shared-KV query projection".into()))?;
             let mut q = project_cpu(backend, w, x, &layer.wqkv_bias)?;
             q.truncate(heads * kd);
             q
@@ -8267,7 +8267,7 @@ fn cpu_attention(
         let mut qkv = project_cpu(backend, w, x, &layer.wqkv_bias)?;
         let q_size = heads * kd * if cfg.arch == ModelArch::Qwen35 { 2 } else { 1 };
         if qkv.len() != q_size + key_heads * (kd + vd) {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "invalid fused QKV dimensions at layer {index}"
             )));
         }
@@ -8279,7 +8279,7 @@ fn cpu_attention(
             project_cpu(
                 backend,
                 w.as_ref()
-                    .ok_or_else(|| VortexError(format!("missing QKV at layer {index}")))?,
+                    .ok_or_else(|| SiliexError(format!("missing QKV at layer {index}")))?,
                 x,
                 bias,
             )
@@ -8313,7 +8313,7 @@ fn cpu_attention(
         || (!cpu.shares_kv && (k.len() != key_heads * kd || v.len() != key_heads * vd))
         || (!gate.is_empty() && kd != vd)
     {
-        return Err(VortexError(format!(
+        return Err(SiliexError(format!(
             "invalid Q/K/V dimensions at layer {index}"
         )));
     }
@@ -8446,7 +8446,7 @@ fn cpu_attention(
             .mla
             .as_ref()
             .and_then(|m| m.v_b.as_ref())
-            .ok_or_else(|| VortexError("missing split MLA value projection".into()))?;
+            .ok_or_else(|| SiliexError("missing split MLA value projection".into()))?;
         let mut projected = Vec::with_capacity(heads * value_width);
         for (h, value) in out.chunks_exact(vd).enumerate() {
             let w = wv.expert_slice(h, value_width)?;
@@ -8471,7 +8471,7 @@ fn project_mla(
     if let Some(q_a) = &w.q_a {
         q_in = project_cpu(backend, q_a, x, &[])?;
         if q_in.len() != w.q_a_norm.len() {
-            return Err(VortexError("invalid MLA query rank".into()));
+            return Err(SiliexError("invalid MLA query rank".into()));
         }
         rms_norm_in_place(&mut q_in, &w.q_a_norm, cfg.norm_eps);
     }
@@ -8486,7 +8486,7 @@ fn project_mla(
     let nope = cfg.qk_nope_head_dim;
     let rot = cfg.qk_rope_head_dim;
     if kv.len() != rank + rot || w.kv_a_norm.len() != rank || nope + rot != kd {
-        return Err(VortexError("invalid MLA KV rank or RoPE dimensions".into()));
+        return Err(SiliexError("invalid MLA KV rank or RoPE dimensions".into()));
     }
     let (kv, rope_key) = kv.split_at_mut(rank);
     rms_norm_in_place(kv, &w.kv_a_norm, cfg.norm_eps);
@@ -8494,9 +8494,9 @@ fn project_mla(
         let k_b = w
             .k_b
             .as_ref()
-            .ok_or_else(|| VortexError("missing split MLA key projection".into()))?;
+            .ok_or_else(|| SiliexError("missing split MLA key projection".into()))?;
         if q.len() != heads * kd {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "invalid MLA query projection dimensions".into(),
             ));
         }
@@ -8512,7 +8512,7 @@ fn project_mla(
     };
     let expanded = project_cpu(backend, kv_b, kv, &[])?;
     if expanded.len() != heads * (nope + vd) {
-        return Err(VortexError("invalid MLA KV expansion dimensions".into()));
+        return Err(SiliexError("invalid MLA KV expansion dimensions".into()));
     }
     let mut k = Vec::with_capacity(heads * kd);
     let mut v = Vec::with_capacity(heads * vd);
@@ -8639,7 +8639,7 @@ impl DeltaBatchScratch {
         state: &mut RecurrentState,
     ) -> Result<()> {
         if state.next_pos != pos {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "recurrent layer expected position {}, got {pos}",
                 state.next_pos
             )));
@@ -8667,7 +8667,7 @@ impl DeltaBatchScratch {
             || !(merged_gate
                 || width == channels && w.gate.as_ref().is_some_and(|g| g.rows() == inner))
         {
-            return Err(VortexError("invalid Gated DeltaNet dimensions".into()));
+            return Err(SiliexError("invalid Gated DeltaNet dimensions".into()));
         }
         let qkvg = &mut self.qkvg[..batch * width];
         let ba = &mut self.beta_alpha[..batch * 2 * heads];
@@ -8706,7 +8706,7 @@ impl DeltaBatchScratch {
             }
             if let Some(weights) = &w.beta_alpha {
                 if weights.rows() != 2 * heads {
-                    return Err(VortexError(
+                    return Err(SiliexError(
                         "invalid Gated DeltaNet beta/alpha dimensions".into(),
                     ));
                 }
@@ -8718,7 +8718,7 @@ impl DeltaBatchScratch {
                     .zip(w.alpha.as_ref())
                     .filter(|(b, a)| b.rows() == heads && a.rows() == heads)
                     .ok_or_else(|| {
-                        VortexError("missing Gated DeltaNet beta/alpha projections".into())
+                        SiliexError("missing Gated DeltaNet beta/alpha projections".into())
                     })?;
                 let (betas, alphas) = ba.split_at_mut(batch * heads);
                 project_batch_multi(
@@ -9004,7 +9004,7 @@ fn depthwise_conv(
     kernel: usize,
 ) -> Result<()> {
     if kernel == 0 || weights.conv.len() != input.len() * kernel {
-        return Err(VortexError(
+        return Err(SiliexError(
             "invalid recurrent convolution dimensions".into(),
         ));
     }
@@ -9032,7 +9032,7 @@ fn recurrent_step(
     state: &mut RecurrentState,
 ) -> Result<Vec<f32>> {
     if state.next_pos != pos {
-        return Err(VortexError(format!(
+        return Err(SiliexError(format!(
             "recurrent layer expected position {}, got {pos}",
             state.next_pos
         )));
@@ -9069,7 +9069,7 @@ fn delta_net_step(
         || w.dt.len() != heads
         || w.norm.len() != dk
     {
-        return Err(VortexError("invalid Gated DeltaNet dimensions".into()));
+        return Err(SiliexError("invalid Gated DeltaNet dimensions".into()));
     }
     let qk = groups * dk;
     let channels = 2 * qk + inner;
@@ -9097,12 +9097,12 @@ fn delta_net_step(
     } else if let Some(gate) = &w.gate {
         project_cpu(backend, gate, x, &[])?
     } else {
-        return Err(VortexError("missing Gated DeltaNet output gate".into()));
+        return Err(SiliexError("missing Gated DeltaNet output gate".into()));
     };
     let (beta, alpha) = if let Some(ba) = &w.beta_alpha {
         let mut beta = project_cpu(backend, ba, x, &[])?;
         if beta.len() != 2 * heads {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "invalid Gated DeltaNet beta/alpha projection dimensions".into(),
             ));
         }
@@ -9121,7 +9121,7 @@ fn delta_net_step(
         }
     } else {
         let Some((beta, alpha)) = w.beta.as_ref().zip(w.alpha.as_ref()) else {
-            return Err(VortexError(
+            return Err(SiliexError(
                 "missing Gated DeltaNet beta/alpha projections".into(),
             ));
         };
@@ -9131,7 +9131,7 @@ fn delta_net_step(
         )
     };
     if conv.len() != channels || z.len() != inner || beta.len() != heads || alpha.len() != heads {
-        return Err(VortexError(
+        return Err(SiliexError(
             "invalid Gated DeltaNet projection dimensions".into(),
         ));
     }
@@ -9201,12 +9201,12 @@ fn mamba_step(
         || !heads.is_multiple_of(groups)
         || w.dt.len() != heads
     {
-        return Err(VortexError("invalid Mamba state dimensions".into()));
+        return Err(SiliexError("invalid Mamba state dimensions".into()));
     }
     let b_size = groups * size;
     let (z, mut conv, dt_in) = if let Some(x_proj) = &scan.x_proj {
         if projected.len() != 2 * inner {
-            return Err(VortexError("invalid Mamba input projection".into()));
+            return Err(SiliexError("invalid Mamba input projection".into()));
         }
         let z = projected.split_off(inner);
         depthwise_conv(w, &mut projected, &mut state.conv, cfg.ssm_conv_kernel)?;
@@ -9214,10 +9214,10 @@ fn mamba_step(
         let dt_proj = scan
             .dt_proj
             .as_ref()
-            .ok_or_else(|| VortexError("missing Mamba timestep weights".into()))?;
+            .ok_or_else(|| SiliexError("missing Mamba timestep weights".into()))?;
         let dt_rank = dt_proj.cols();
         if dt_bc.len() != dt_rank + 2 * b_size {
-            return Err(VortexError("invalid Mamba timestep projection".into()));
+            return Err(SiliexError("invalid Mamba timestep projection".into()));
         }
         let mut bc = dt_bc.split_off(dt_rank);
         let (b, c) = bc.split_at_mut(b_size);
@@ -9238,7 +9238,7 @@ fn mamba_step(
         (z, projected, dt)
     } else {
         if projected.len() != 2 * inner + 2 * b_size + heads {
-            return Err(VortexError("invalid Mamba-2 input projection".into()));
+            return Err(SiliexError("invalid Mamba-2 input projection".into()));
         }
         let dt = projected.split_off(2 * inner + 2 * b_size);
         let mut conv = projected.split_off(inner);
@@ -9249,7 +9249,7 @@ fn mamba_step(
         || (w.a.len() != heads && w.a.len() != heads * size)
         || (scan.skip.len() != inner && scan.skip.len() != heads)
     {
-        return Err(VortexError("invalid Mamba recurrent weights".into()));
+        return Err(SiliexError("invalid Mamba recurrent weights".into()));
     }
     let (u, bc) = conv.split_at_mut(inner);
     let (b, c) = bc.split_at(b_size);
@@ -9278,7 +9278,7 @@ fn mamba_step(
     }
     if !w.norm.is_empty() {
         if w.norm.len() != inner {
-            return Err(VortexError("invalid Mamba output normalization".into()));
+            return Err(SiliexError("invalid Mamba output normalization".into()));
         }
         let group_size = inner / groups;
         for (u, w) in u
@@ -10214,7 +10214,7 @@ mod wave2b_tests {
         assert!(cpu.supports_resident_arch(true));
         let mut gpu = Transformer::with_backend(&file, 1, BackendKind::Cuda).unwrap();
         if gpu.backend.cuda().is_none() {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
         let res = gpu.gpu_res.as_ref().expect("GPT-2 CUDA residency");
@@ -10349,7 +10349,7 @@ mod wave2b_tests {
             &gguf, 1, BackendKind::Cuda, TransformerOptions::default(),
         ).unwrap();
         if gpu.backend.cuda().is_none() {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
             return;
         }
         let res = gpu.gpu_res.as_ref().expect("CUDA resident state");

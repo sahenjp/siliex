@@ -3,26 +3,26 @@ use std::fmt;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-pub struct VortexError(pub String);
+pub struct SiliexError(pub String);
 
-impl fmt::Display for VortexError {
+impl fmt::Display for SiliexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for VortexError {}
+impl std::error::Error for SiliexError {}
 
-impl From<std::io::Error> for VortexError {
+impl From<std::io::Error> for SiliexError {
     fn from(e: std::io::Error) -> Self {
         Self(e.to_string())
     }
 }
 
-pub type Result<T> = std::result::Result<T, VortexError>;
+pub type Result<T> = std::result::Result<T, SiliexError>;
 
 pub fn err<T>(msg: impl Into<String>) -> Result<T> {
-    Err(VortexError(msg.into()))
+    Err(SiliexError(msg.into()))
 }
 
 #[allow(non_camel_case_types)]
@@ -339,11 +339,11 @@ impl TensorView {
         let cols = self.cols();
         let bytes = rows_per_expert
             .checked_mul(self.dtype().row_bytes(cols))
-            .ok_or_else(|| VortexError(format!("expert tensor overflow: {}", self.meta.name)))?;
+            .ok_or_else(|| SiliexError(format!("expert tensor overflow: {}", self.meta.name)))?;
         let start = expert
             .checked_mul(bytes)
             .and_then(|off| self.data_start.checked_add(off))
-            .ok_or_else(|| VortexError(format!("expert tensor offset overflow: {}", self.meta.name)))?;
+            .ok_or_else(|| SiliexError(format!("expert tensor offset overflow: {}", self.meta.name)))?;
         if start.checked_add(self.data_len - self.data_start.min(self.data_len)).is_none() || expert * bytes + bytes > self.data_len {
             return err(format!("expert tensor out of bounds: {}", self.meta.name));
         }

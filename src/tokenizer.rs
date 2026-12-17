@@ -1,5 +1,5 @@
 use crate::gguf::GgufFile;
-use crate::types::{ModelArch, Result, VortexError};
+use crate::types::{ModelArch, Result, SiliexError};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
@@ -30,7 +30,7 @@ impl Tokenizer {
         let tokens_kv = gguf
             .get_kv("tokenizer.ggml.tokens")
             .and_then(|v| v.as_str_array())
-            .ok_or_else(|| VortexError("missing tokenizer.ggml.tokens in GGUF".into()))?;
+            .ok_or_else(|| SiliexError("missing tokenizer.ggml.tokens in GGUF".into()))?;
         let vocab = tokens_kv.to_vec();
         let mut token_to_id = HashMap::with_capacity(vocab.len());
         for (i, tok) in vocab.iter().enumerate() {

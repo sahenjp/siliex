@@ -1,7 +1,7 @@
 use crate::quant::dequantize_row;
 use crate::types::{
     DType, FfnActivation, ModelArch, ModelConfig, MoeRouting, NormKind, PosEmbKind, Result,
-    RopeScalingType, TensorMeta, TensorView, VortexError,
+    RopeScalingType, TensorMeta, TensorView, SiliexError,
 };
 use std::collections::HashMap;
 #[cfg(any(unix, windows))]
@@ -239,7 +239,7 @@ impl GgufValType {
             10 => Self::Uint64,
             11 => Self::Int64,
             12 => Self::Float64,
-            _ => return Err(VortexError(format!("invalid GGUF value type: {v}"))),
+            _ => return Err(SiliexError(format!("invalid GGUF value type: {v}"))),
         })
     }
 }
@@ -343,7 +343,7 @@ impl<'a> Cursor<'a> {
             .checked_add(n)
             .is_none_or(|end| end > self.data.len())
         {
-            return Err(VortexError("unexpected EOF in GGUF".into()));
+            return Err(SiliexError("unexpected EOF in GGUF".into()));
         }
         let out = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -397,7 +397,7 @@ impl<'a> Cursor<'a> {
         usize::try_from(count)
             .ok()
             .filter(|&n| n <= (self.data.len() - self.pos) / min_width)
-            .ok_or_else(|| VortexError("GGUF count exceeds remaining bytes".into()))
+            .ok_or_else(|| SiliexError("GGUF count exceeds remaining bytes".into()))
     }
 
     fn read_byte_slice(&mut self) -> Result<&'a [u8]> {
@@ -507,8 +507,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn allocation_error(e: std::collections::TryReserveError) -> VortexError {
-    VortexError(format!("cannot allocate GGUF metadata: {e}"))
+fn allocation_error(e: std::collections::TryReserveError) -> SiliexError {
+    SiliexError(format!("cannot allocate GGUF metadata: {e}"))
 }
 
 /// GGUF v2/v3 reader with shared, read-only backing for zero-copy tensor views.
@@ -529,7 +529,7 @@ impl GgufFile {
     pub fn open(path: impl AsRef<str>) -> Result<Self> {
         let path = path.as_ref().to_string();
         let bytes = MappedBytes::open(&path)
-            .map_err(|e| VortexError(format!("failed to read GGUF file {path}: {e}")))?;
+            .map_err(|e| SiliexError(format!("failed to read GGUF file {path}: {e}")))?;
         Self::from_data(path, bytes)
     }
 
@@ -540,7 +540,7 @@ impl GgufFile {
 
     fn from_data(path: String, bytes: MappedBytes) -> Result<Self> {
         if bytes.len() < 24 {
-            return Err(VortexError(format!("file too small to be GGUF: {path}")));
+            return Err(SiliexError(format!("file too small to be GGUF: {path}")));
         }
         let mut f = Self {
             path,
@@ -581,7 +581,7 @@ impl GgufFile {
     }
 
     fn tensor_range(&self, meta: &TensorMeta) -> Result<Range<usize>> {
-        let invalid = || VortexError(format!("invalid tensor size or offset: {}", meta.name));
+        let invalid = || SiliexError(format!("invalid tensor size or offset: {}", meta.name));
         let len = meta.checked_n_bytes().ok_or_else(invalid)?;
         let start = self
             .data_offset
@@ -591,7 +591,7 @@ impl GgufFile {
         let end = start
             .checked_add(len)
             .filter(|&n| n <= self.data.len())
-            .ok_or_else(|| VortexError(format!("tensor out of bounds: {}", meta.name)))?;
+            .ok_or_else(|| SiliexError(format!("tensor out of bounds: {}", meta.name)))?;
         Ok(start..end)
     }
 
@@ -602,7 +602,7 @@ impl GgufFile {
     pub fn tensor_view(&self, name: &str) -> Result<TensorView> {
         let meta = self
             .tensor_meta(name)
-            .ok_or_else(|| VortexError(format!("missing tensor: {name}")))?;
+            .ok_or_else(|| SiliexError(format!("missing tensor: {name}")))?;
         let range = self.tensor_range(meta)?;
         Ok(TensorView::from_gguf(
             meta.clone(),
@@ -1230,11 +1230,11 @@ impl GgufFile {
     fn parse(&mut self) -> Result<()> {
         let mut c = Cursor::new(&self.data);
         if c.take(4)? != b"GGUF" {
-            return Err(VortexError("invalid GGUF magic".into()));
+            return Err(SiliexError("invalid GGUF magic".into()));
         }
         self.version = c.read_u32()?;
         if !(2..=3).contains(&self.version) {
-            return Err(VortexError(format!(
+            return Err(SiliexError(format!(
                 "unsupported GGUF version: {}",
                 self.version
             )));
@@ -1283,7 +1283,7 @@ impl GgufFile {
         self.data_offset = (c.pos as u64)
             .checked_add(padding)
             .filter(|&n| n <= self.data.len() as u64)
-            .ok_or_else(|| VortexError("GGUF data section out of bounds".into()))?;
+            .ok_or_else(|| SiliexError("GGUF data section out of bounds".into()))?;
         for meta in &self.tensors {
             self.tensor_range(meta)?;
         }
@@ -1311,7 +1311,7 @@ mod tests {
     }
 
     fn path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("vortex-gguf-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("siliex-gguf-{}-{name}", std::process::id()))
     }
 
     #[test]

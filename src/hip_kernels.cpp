@@ -1,12 +1,12 @@
-// HIP runtime-compiled kernels for Vortex.  HIPRTC predefines the device
+// HIP runtime-compiled kernels for Siliex.  HIPRTC predefines the device
 // builtins and vector types; keeping this file self-contained avoids a ROCm
 // SDK dependency on machines that only have the runtime installed.
 
 #ifndef WAVE_SIZE
 #define WAVE_SIZE 64
 #endif
-#ifndef VORTEX_USE_SDOT4
-#define VORTEX_USE_SDOT4 0
+#ifndef SILIEX_USE_SDOT4
+#define SILIEX_USE_SDOT4 0
 #endif
 
 using uchar = unsigned char;
@@ -68,7 +68,7 @@ __device__ inline int pack4s(int a0, int a1, int a2, int a3) {
 }
 
 __device__ inline int amd_dot4(int a, int b, int acc) {
-#if VORTEX_USE_SDOT4
+#if SILIEX_USE_SDOT4
     return __builtin_amdgcn_sdot4(a, b, acc, false);
 #else
     int out = acc;

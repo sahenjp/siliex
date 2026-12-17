@@ -2,7 +2,7 @@ use crate::grammar::JsonGrammar;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use crate::transformer::Transformer;
-use crate::types::{KvDtype, Result, SampleParams, VortexError};
+use crate::types::{KvDtype, Result, SampleParams, SiliexError};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -561,7 +561,7 @@ impl<'a> ContinuousBatchScheduler<'a> {
             let token = slot
                 .input_token
                 .take()
-                .ok_or_else(|| VortexError("continuous batch slot missing input token".into()))?;
+                .ok_or_else(|| SiliexError("continuous batch slot missing input token".into()))?;
             if slot.pos >= slot.kv.max_seq() {
                 slot.cache_evicted = true;
             }
@@ -720,7 +720,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture(name: &str) -> (GgufFile, Tokenizer, Transformer) {
-        let path = std::env::temp_dir().join(format!("vortex_sched_{name}_{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("siliex_sched_{name}_{}.gguf", std::process::id()));
         let path_s = path.to_string_lossy().into_owned();
         write_synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();

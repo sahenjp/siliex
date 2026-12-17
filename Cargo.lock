@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "vortex-llm"
+name = "siliex"
 version = "0.1.0"

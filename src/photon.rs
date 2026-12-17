@@ -1526,7 +1526,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "vortex-photon-{}-{nanos}-{name}",
+            "siliex-photon-{}-{nanos}-{name}",
             std::process::id()
         ))
     }

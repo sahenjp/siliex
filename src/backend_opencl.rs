@@ -446,13 +446,13 @@ impl OpenClBackend {
             get_event_time: sym!(ClGetEventProfilingInfo, "clGetEventProfilingInfo"),
             release_event: sym!(ClReleaseEvent, "clReleaseEvent"),
         };
-        let profiling = std::env::var_os("VORTEX_OPENCL_PROFILE").is_some_and(|v| v == "1");
+        let profiling = std::env::var_os("SILIEX_OPENCL_PROFILE").is_some_and(|v| v == "1");
         unsafe {
             let mut devices = Self::enumerate_devices(&fns);
             if devices.is_empty() {
                 return None;
             }
-            if let Ok(sel) = std::env::var("VORTEX_OPENCL_DEVICE") {
+            if let Ok(sel) = std::env::var("SILIEX_OPENCL_DEVICE") {
                 let needle = sel.trim().to_ascii_lowercase();
                 if !needle.is_empty() {
                     let selected = needle

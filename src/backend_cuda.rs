@@ -168,8 +168,8 @@ struct GraphFns {
 
 impl GraphFns {
     fn load(lib: &DynLib) -> Option<Self> {
-        if std::env::var_os("VORTEX_CUDA_NO_GRAPH").is_some()
-            || std::env::var_os("VORTEX_CUDA_DEBUG").is_some()
+        if std::env::var_os("SILIEX_CUDA_NO_GRAPH").is_some()
+            || std::env::var_os("SILIEX_CUDA_DEBUG").is_some()
         {
             return None;
         }
@@ -369,7 +369,7 @@ impl TensorCoreKernels {
         let mut module = std::ptr::null_mut();
         let rc = (fns.mod_load)(&mut module, ptx.as_ptr().cast());
         if rc != CUDA_SUCCESS {
-            if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+            if std::env::var_os("SILIEX_CUDA_DEBUG").is_some() {
                 eprintln!("CUDA Tensor Core PTX module load failed: {rc}");
             }
             return None;
@@ -399,7 +399,7 @@ impl TensorCoreKernels {
             gemm,
             direct,
             // Choose once so packing and dispatch always agree on the lane layout.
-            fp32_accum: std::env::var_os("VORTEX_CUDA_FP32_ACCUM").is_some(),
+            fp32_accum: std::env::var_os("SILIEX_CUDA_FP32_ACCUM").is_some(),
             sum_split_k,
             pack,
             cast_input,
@@ -607,7 +607,7 @@ impl CudaBackend {
             if (fns.device_count)(&mut count) != CUDA_SUCCESS || count <= 0 {
                 return None;
             }
-            let preferred = std::env::var("VORTEX_CUDA_DEVICE")
+            let preferred = std::env::var("SILIEX_CUDA_DEVICE")
                 .ok()
                 .and_then(|v| v.parse::<i32>().ok())
                 .filter(|&i| i >= 0 && i < count);
@@ -676,7 +676,7 @@ impl CudaBackend {
             let gemv_load = (fns.mod_load)(&mut gemv_mod, gemv_ptx.as_ptr().cast());
             let ops_load = (fns.mod_load)(&mut ops_mod, ops_ptx.as_ptr().cast());
             if gemv_load != CUDA_SUCCESS || ops_load != CUDA_SUCCESS {
-                if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                if std::env::var_os("SILIEX_CUDA_DEBUG").is_some() {
                     eprintln!("CUDA PTX module load failed: gemv={gemv_load} ops={ops_load}");
                 }
                 if !gemv_mod.is_null() {
@@ -794,9 +794,9 @@ impl CudaBackend {
                 d_out_cap: 0,
                 decode_graph: graph_fns.and_then(|graph| DecodeGraph::new(graph, &fns)),
                 batch_decode_graphs: RefCell::new(None),
-                debug: std::env::var_os("VORTEX_CUDA_DEBUG").is_some(),
+                debug: std::env::var_os("SILIEX_CUDA_DEBUG").is_some(),
                 tensor_cores: if compute_major >= 8
-                    && std::env::var_os("VORTEX_CUDA_NO_MMA").is_none()
+                    && std::env::var_os("SILIEX_CUDA_NO_MMA").is_none()
                 {
                     OnceCell::new()
                 } else {
@@ -830,7 +830,7 @@ impl CudaBackend {
             }
             if graph.exec.is_null() {
                 if !graph.fns.begin(self.stream) {
-                    if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                    if std::env::var_os("SILIEX_CUDA_DEBUG").is_some() {
                         eprintln!("CUDA greedy graph capture failed at begin");
                     }
                     graph.destroy(&self.fns, self.stream);
@@ -846,7 +846,7 @@ impl CudaBackend {
                     (graph.fns.destroy)(captured);
                 }
                 if !ready {
-                    if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+                    if std::env::var_os("SILIEX_CUDA_DEBUG").is_some() {
                         eprintln!(
                             "CUDA greedy graph capture failed: enqueued={enqueued} ended={ended}"
                         );
@@ -1282,12 +1282,12 @@ impl CudaBackend {
     // Fill only spare VRAM after allocating KV, graph slots and prefill.
     // Prioritize Q6, whose 210-byte stride forces split loads on alternate blocks.
     pub(crate) fn cache_decode_weights(&mut self, weights: &[(CuDevicePtr, &TensorView, usize)]) {
-        if std::env::var_os("VORTEX_CUDA_NO_REPACK").is_some() {
+        if std::env::var_os("SILIEX_CUDA_NO_REPACK").is_some() {
             return;
         }
         // On Ampere the wider loads help small projections. Once a matrix
         // streams from DRAM, the extra header bytes can outweigh the savings.
-        let all = std::env::var_os("VORTEX_CUDA_REPACK_ALL").is_some();
+        let all = std::env::var_os("SILIEX_CUDA_REPACK_ALL").is_some();
         let available = self.available_vram();
         let mut bytes = 0;
         let mut entries = Vec::new();
@@ -2967,7 +2967,7 @@ impl CudaBackend {
             sync
         };
         if sync != CUDA_SUCCESS || copy != CUDA_SUCCESS {
-            if std::env::var_os("VORTEX_CUDA_DEBUG").is_some() {
+            if std::env::var_os("SILIEX_CUDA_DEBUG").is_some() {
                 eprintln!(
                     "CUDA finish_logits failed: sync={sync} copy={copy} bytes={}",
                     dst.len() * 4
@@ -3076,12 +3076,12 @@ pub(crate) struct CudaProfile {
 
 impl CudaBackend {
     pub(crate) fn decode_profile(&self, pos: usize, event_count: usize) -> Option<CudaProfile> {
-        std::env::var_os("VORTEX_CUDA_PROFILE")?;
+        std::env::var_os("SILIEX_CUDA_PROFILE")?;
         self.stream_profile(pos, event_count)
     }
 
     pub(crate) fn prefill_profile(&self, pos: usize, event_count: usize) -> Option<CudaProfile> {
-        std::env::var_os("VORTEX_CUDA_PROFILE_PREFILL")?;
+        std::env::var_os("SILIEX_CUDA_PROFILE_PREFILL")?;
         self.stream_profile(pos, event_count)
     }
 
@@ -3202,7 +3202,7 @@ mod tests {
     fn test_cuda() -> Option<CudaBackend> {
         let cuda = CudaBackend::try_init();
         assert!(
-            cuda.is_some() || std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(),
+            cuda.is_some() || std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
             "CUDA backend required"
         );
         cuda
@@ -3685,7 +3685,7 @@ mod tests {
         cuda.cache_decode_weights(&projection);
         assert!(cuda.decode_weight(src, w.dtype(), 3, 512).is_none());
         assert_eq!(cuda.decode_weight(src, w.dtype(), 6, 512).is_some(),
-            std::env::var_os("VORTEX_CUDA_NO_REPACK").is_none());
+            std::env::var_os("SILIEX_CUDA_NO_REPACK").is_none());
         cuda.reset_resident();
         assert!(cuda.decode_cache.is_empty());
     }
@@ -3795,7 +3795,7 @@ mod tests {
                 assert!(cuda.launch_qkv_k(out, weights, b, tensors.each_ref(), q8));
                 for i in 0..3 {
                     if cols.is_multiple_of(512) && dtypes[i] != DType::Q5_K
-                        && std::env::var_os("VORTEX_CUDA_NO_REPACK").is_none() {
+                        && std::env::var_os("SILIEX_CUDA_NO_REPACK").is_none() {
                         assert!(cuda.decode_weight(weights[i], dtypes[i], rows[i], cols).is_some());
                     }
                     let mut fused = vec![0.0; rows[i]];
@@ -4146,7 +4146,7 @@ mod tests {
     #[test]
     fn direct_mma_matches_cpu() {
         let Some(mut cuda) = test_cuda().filter(|cuda| cuda.has_tensor_cores()) else {
-            assert!(std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(), "MMA unavailable");
+            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "MMA unavailable");
             return;
         };
         check_tensor_core_gemm(&mut cuda, 128, 512, &[5, 64, 65, 128]);
@@ -4157,8 +4157,8 @@ mod tests {
         let Some(mut cuda) = test_cuda() else { return };
         if !cuda.can_fuse_silu(DType::Q4_K, 8192) {
             assert!(
-                std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none()
-                    || std::env::var_os("VORTEX_CUDA_FP32_ACCUM").is_some(),
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none()
+                    || std::env::var_os("SILIEX_CUDA_FP32_ACCUM").is_some(),
                 "Direct MMA unavailable",
             );
             return;
@@ -4200,7 +4200,7 @@ mod tests {
         let Some(mut cuda) = CudaBackend::try_init().filter(|cuda| cuda.has_tensor_cores())
         else {
             assert!(
-                std::env::var_os("VORTEX_CUDA_TEST_MMA").is_none(),
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
                 "Tensor Core CUDA backend required"
             );
             return;

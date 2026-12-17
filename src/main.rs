@@ -2,23 +2,23 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use vortex_llm::backend::BackendKind;
-use vortex_llm::gguf::GgufFile;
-use vortex_llm::gpu_orchestrator::{parse_gpu_orchestrator_cli, ImagePipelineOrchestrator};
-use vortex_llm::grammar::JsonGrammar;
-use vortex_llm::photon::{self, PhotonConfig, PhotonConvertOptions};
-use vortex_llm::sampler::{Mirostat, Sampler, SamplerConfig};
-use vortex_llm::server::HttpServer;
-use vortex_llm::tokenizer::Tokenizer;
-use vortex_llm::transformer::{
+use siliex::backend::BackendKind;
+use siliex::gguf::GgufFile;
+use siliex::gpu_orchestrator::{parse_gpu_orchestrator_cli, ImagePipelineOrchestrator};
+use siliex::grammar::JsonGrammar;
+use siliex::photon::{self, PhotonConfig, PhotonConvertOptions};
+use siliex::sampler::{Mirostat, Sampler, SamplerConfig};
+use siliex::server::HttpServer;
+use siliex::tokenizer::Tokenizer;
+use siliex::transformer::{
     GpuLayers, SelfSpeculativeDecoder, SpeculativeDecoder, Transformer, TransformerOptions,
 };
-use vortex_llm::types::{KvDtype, Result, SampleParams, VortexError};
+use siliex::types::{KvDtype, Result, SampleParams, SiliexError};
 
 fn print_usage() {
-    print!(r"vortex-llm  |  Local GGUF inference and image generation
+    print!(r"siliex  |  Local GGUF inference and image generation
 
-Usage: vortex-llm <command> [options]
+Usage: siliex <command> [options]
 
 Commands:
   info -m <FILE>              Inspect a GGUF model
@@ -99,7 +99,7 @@ fn real_main() -> Result<()> {
     let args = std::env::args_os()
         .map(|arg| {
             arg.into_string()
-                .map_err(|_| VortexError("arguments must be valid UTF-8".into()))
+                .map_err(|_| SiliexError("arguments must be valid UTF-8".into()))
         })
         .collect::<Result<Vec<_>>>()?;
     if args.len() < 2 || matches!(args[1].as_str(), "-h" | "--help" | "help") {
@@ -147,7 +147,7 @@ fn real_main() -> Result<()> {
         let a = args[i].as_str();
         let mut next_val = || -> Result<String> {
             if i + 1 >= args.len() {
-                return Err(VortexError(format!("missing value for {a}")));
+                return Err(SiliexError(format!("missing value for {a}")));
             }
             i += 1;
             Ok(args[i].clone())
@@ -157,7 +157,7 @@ fn real_main() -> Result<()> {
             "-o" | "--output" if cmd == "photon-convert" => output_path = next_val()?,
             "--chunk-size" | "--levels" | "--local-window" if cmd == "photon-convert" => {
                 let value = next_val()?.parse()
-                    .map_err(|_| VortexError(format!("invalid {a} value")))?;
+                    .map_err(|_| SiliexError(format!("invalid {a} value")))?;
                 match a {
                     "--chunk-size" => conversion.chunk_size = value,
                     "--levels" => conversion.levels = value,
@@ -177,7 +177,7 @@ fn real_main() -> Result<()> {
             "-f" | "--file" if cmd == "run" => {
                 let path = next_val()?;
                 prompt = std::fs::read_to_string(&path)
-                    .map_err(|err| VortexError(format!("cannot read prompt file {path:?}: {err}")))?;
+                    .map_err(|err| SiliexError(format!("cannot read prompt file {path:?}: {err}")))?;
                 if prompt.ends_with('\n') {
                     prompt.pop();
                 }
@@ -186,42 +186,42 @@ fn real_main() -> Result<()> {
             "-n" | "--n-predict" => {
                 n_predict = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid -n value".to_string()))?
+                    .map_err(|_| SiliexError("invalid -n value".to_string()))?
             }
             "--pp" => {
                 pp = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --pp value".into()))?
+                    .map_err(|_| SiliexError("invalid --pp value".into()))?
             }
             "--tg" => {
                 tg = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --tg value".into()))?
+                    .map_err(|_| SiliexError("invalid --tg value".into()))?
             }
             "--batch" => {
                 batch = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --batch value".into()))?;
+                    .map_err(|_| SiliexError("invalid --batch value".into()))?;
                 if !(1..=16).contains(&batch) {
-                    return Err(VortexError("--batch must be in 1..=16".into()));
+                    return Err(SiliexError("--batch must be in 1..=16".into()));
                 }
             }
             "--max-batch" => {
                 max_batch = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --max-batch value".into()))?;
+                    .map_err(|_| SiliexError("invalid --max-batch value".into()))?;
                 if !(1..=16).contains(&max_batch) {
-                    return Err(VortexError("--max-batch must be in 1..=16".into()));
+                    return Err(SiliexError("--max-batch must be in 1..=16".into()));
                 }
             }
             "-t" | "--threads" => {
                 n_threads = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid thread count".into()))?
+                    .map_err(|_| SiliexError("invalid thread count".into()))?
             }
             "-c" | "--ctx-size" | "--ctx" => {
                 options.context_size = Some(next_val()?.parse().map_err(|_| {
-                    VortexError("invalid context length".into())
+                    SiliexError("invalid context length".into())
                 })?);
             }
             "-ngl" | "--gpu-layers" => {
@@ -230,7 +230,7 @@ fn real_main() -> Result<()> {
                     "all" => GpuLayers::All,
                     "auto" => GpuLayers::Auto,
                     _ => GpuLayers::Count(value.parse().map_err(|_| {
-                        VortexError("GPU layer count must be a nonnegative integer, all, or auto".into())
+                        SiliexError("GPU layer count must be a nonnegative integer, all, or auto".into())
                     })?),
                 };
             }
@@ -238,20 +238,20 @@ fn real_main() -> Result<()> {
             "--kv-budget" => {
                 kv_budget = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --kv-budget value".into()))?
+                    .map_err(|_| SiliexError("invalid --kv-budget value".into()))?
             }
             "--self-spec" => {
                 self_spec = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --self-spec value".into()))?
+                    .map_err(|_| SiliexError("invalid --self-spec value".into()))?
             }
             "--draft-model" if cmd == "run" => draft_path = Some(next_val()?),
             "--draft-max" if cmd == "run" => {
                 draft_max = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --draft-max value".into()))?;
+                    .map_err(|_| SiliexError("invalid --draft-max value".into()))?;
                 if draft_max == 0 {
-                    return Err(VortexError("--draft-max must be positive".into()));
+                    return Err(SiliexError("--draft-max must be positive".into()));
                 }
             }
             "--json" => json_mode = true,
@@ -259,28 +259,28 @@ fn real_main() -> Result<()> {
             "--port" => {
                 port = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --port value".into()))?
+                    .map_err(|_| SiliexError("invalid --port value".into()))?
             }
             "--backend" => backend_kind = BackendKind::parse(&next_val()?)?,
             "--temp" => {
                 sp.temperature = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --temp value".into()))?
+                    .map_err(|_| SiliexError("invalid --temp value".into()))?
             }
             "--top-k" => {
                 sp.top_k = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --top-k value".into()))?
+                    .map_err(|_| SiliexError("invalid --top-k value".into()))?
             }
             "--top-p" => {
                 sp.top_p = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --top-p value".into()))?
+                    .map_err(|_| SiliexError("invalid --top-p value".into()))?
             }
             "--min-p" => {
                 sp.min_p = next_val()?
                     .parse()
-                    .map_err(|_| VortexError("invalid --min-p value".into()))?
+                    .map_err(|_| SiliexError("invalid --min-p value".into()))?
             }
             "--typical" | "--typical-p" if cmd == "run" => {
                 sampling.typical_p = parse_sampling_value(a, &next_val()?, 0.0..=1.0)?;
@@ -290,7 +290,7 @@ fn real_main() -> Result<()> {
                     "0" => Mirostat::Disabled,
                     "1" => Mirostat::V1,
                     "2" => Mirostat::V2,
-                    _ => return Err(VortexError("--mirostat must be 0, 1, or 2".into())),
+                    _ => return Err(SiliexError("--mirostat must be 0, 1, or 2".into())),
                 };
             }
             "--mirostat-tau" | "--mirostat-ent" if cmd == "run" => {
@@ -300,33 +300,33 @@ fn real_main() -> Result<()> {
                 sampling.mirostat_eta = parse_sampling_value(a, &next_val()?, 0.0..=f32::MAX)?;
             }
             _ => {
-                return Err(VortexError(format!("unknown argument: {a}")));
+                return Err(SiliexError(format!("unknown argument: {a}")));
             }
         }
         i += 1;
     }
 
     if draft_path.is_some() && (self_spec > 0 || json_mode) {
-        return Err(VortexError(
+        return Err(SiliexError(
             "--draft-model cannot be combined with --self-spec or --json".into(),
         ));
     }
     if draft_path.is_some() && (sampling.typical_p < 1.0 || sampling.mirostat != Mirostat::Disabled)
     {
-        return Err(VortexError(
+        return Err(SiliexError(
             "--draft-model cannot be combined with active local typicality or Mirostat".into(),
         ));
     }
     if model_path.is_empty() {
         print_usage();
-        return Err(VortexError("missing model path (-m <model.gguf>)".into()));
+        return Err(SiliexError("missing model path (-m <model.gguf>)".into()));
     }
     if cmd == "photon-convert" {
         if output_path.is_empty() {
-            return Err(VortexError("missing output path (-o <output.gguf>)".into()));
+            return Err(SiliexError("missing output path (-o <output.gguf>)".into()));
         }
         let report = photon::convert_gguf_to_photon(Path::new(&model_path), Path::new(&output_path), conversion)
-            .map_err(VortexError)?;
+            .map_err(SiliexError)?;
         println!("Tensors: {} -> {}", report.input_tensors, report.output_tensors);
         println!("Bytes:   {} -> {}", report.input_bytes, report.output_bytes);
         println!("Theoretical PHOTON KV reduction: {:.2}x", report.theoretical_kv_reduction);
@@ -383,16 +383,16 @@ fn real_main() -> Result<()> {
             let mut kv = model.new_kv_cache(bench_context, kv_dtype);
             let prompt_toks = vec![1u32; pp];
             let profile_cpu = (backend_kind == BackendKind::Cpu || options.gpu_layers == GpuLayers::Count(0))
-                && std::env::var_os("VORTEX_CPU_PROFILE").is_some_and(|v| v == "1");
+                && std::env::var_os("SILIEX_CPU_PROFILE").is_some_and(|v| v == "1");
             if profile_cpu {
-                vortex_llm::cpu_profile::begin();
+                siliex::cpu_profile::begin();
             }
             let t0 = Instant::now();
             let _ = model.prefill(&prompt_toks, &mut kv)?;
             let pp_sec = t0.elapsed().as_secs_f64();
             if profile_cpu {
-                vortex_llm::cpu_profile::report("prefill");
-                vortex_llm::cpu_profile::begin();
+                siliex::cpu_profile::report("prefill");
+                siliex::cpu_profile::begin();
             }
 
             let mut tok = 1u32;
@@ -425,7 +425,7 @@ fn real_main() -> Result<()> {
                 t2.elapsed().as_secs_f64()
             };
             if profile_cpu {
-                vortex_llm::cpu_profile::report("decode");
+                siliex::cpu_profile::report("decode");
             }
             println!(
                 "Prompt eval (pp{}): {:.2} tok/s ({:.2} ms)",
@@ -454,14 +454,14 @@ fn real_main() -> Result<()> {
         }
         "serve" => {
             let image_options = parse_gpu_orchestrator_cli(&image_args)
-                .map_err(|error| VortexError(error.to_string()))?;
+                .map_err(|error| SiliexError(error.to_string()))?;
             options.vram_limit_bytes = Some(image_options.config.llm_reserved_mb.checked_mul(1024 * 1024)
-                .ok_or_else(|| VortexError("LLM VRAM budget exceeds the platform size limit".into()))?);
+                .ok_or_else(|| SiliexError("LLM VRAM budget exceeds the platform size limit".into()))?);
             options.cuda_batch_slots = max_batch;
             let images = Arc::new(ImagePipelineOrchestrator::new(image_options.config)
-                .map_err(|error| VortexError(error.to_string()))?);
+                .map_err(|error| SiliexError(error.to_string()))?);
             for spec in image_options.models {
-                images.register_model(spec).map_err(|error| VortexError(error.to_string()))?;
+                images.register_model(spec).map_err(|error| SiliexError(error.to_string()))?;
             }
             let tokenizer = Tokenizer::from_gguf(&gguf)?;
             let mut model = Transformer::with_options(&gguf, n_threads, backend_kind, options)?;
@@ -475,7 +475,7 @@ fn real_main() -> Result<()> {
             let mut model = Transformer::with_options(&gguf, n_threads, backend_kind, options)?;
             eprintln!("[backend] {}", model.backend_summary());
             if self_spec > 0 && !json_mode && model.photon_config().is_some() {
-                return Err(VortexError("LayerSkip and PHOTON cannot share the same decoding session".into()));
+                return Err(SiliexError("LayerSkip and PHOTON cannot share the same decoding session".into()));
             }
             let mut tokens = tokenizer.encode_prompt(&prompt, &system_prompt);
             if tokens.is_empty() {
@@ -486,7 +486,7 @@ fn real_main() -> Result<()> {
                 let draft_gguf = GgufFile::open(path)?;
                 let draft_tokenizer = Tokenizer::from_gguf(&draft_gguf)?;
                 if !tokenizer.shares_token_ids_with(&draft_tokenizer) {
-                    return Err(VortexError(
+                    return Err(SiliexError(
                         "draft and target models must share token IDs".into(),
                     ));
                 }
@@ -639,7 +639,7 @@ fn real_main() -> Result<()> {
         }
         _ => {
             print_usage();
-            Err(VortexError(format!("unknown command: {cmd}")))
+            Err(SiliexError(format!("unknown command: {cmd}")))
         }
     }
 }
@@ -652,12 +652,12 @@ fn parse_sampling_value(
     arg.parse::<f32>()
         .ok()
         .filter(|value| bounds.contains(value))
-        .ok_or_else(|| VortexError(format!("invalid {option} value: {arg:?}")))
+        .ok_or_else(|| SiliexError(format!("invalid {option} value: {arg:?}")))
 }
 
 fn report_run(prompt_len: usize, generated: usize, prompt_time: f64, decode_time: f64) {
     eprintln!(
-        "\n[vortex-llm] pp={} ({:.1} tok/s), tg={} ({:.1} tok/s)",
+        "\n[siliex] pp={} ({:.1} tok/s), tg={} ({:.1} tok/s)",
         prompt_len,
         prompt_len as f64 / prompt_time.max(1e-9),
         generated,
