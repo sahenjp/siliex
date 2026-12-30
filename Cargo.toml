@@ -2,6 +2,12 @@
 name = "siliex"
 version = "0.1.0"
 edition = "2021"
+description = "Zero-dependency GGUF LLM inference engine in pure Rust with CPU SIMD, CUDA PTX, AMD HIP, and OpenCL backends"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/sahenjp/siliex"
+keywords = ["llm", "gguf", "inference", "cuda", "opencl"]
+categories = ["command-line-utilities", "science"]
 
 [dependencies]
 

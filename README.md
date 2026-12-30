@@ -19,8 +19,8 @@ Open `http://127.0.0.1:8080/` for streaming chat, image previews, model switchin
   - **Attention and decode.** Causal FlashAttention processes queries in tiles of 32 for eligible FP16 KV caches. Q5_K also supports native Q8_1 integer dot-product kernels for decode and batched prefill when MMA is unavailable. Supported devices without Tensor Core prefill use quantized kernels. GPU-resident decode supports grouped-query attention and fuses per-head Q/K normalization, RoPE, and FP16 KV cache writes. Greedy decode can replay CUDA Graphs and copy only the selected token ID to the host.
   - **GPU-resident models.** Qwen3.5 hybrid layers support Gated DeltaNet with both fused and separate QKV, gate, beta, and alpha projections. GPT-2 runs on the GPU with LayerNorm, learned position embeddings, bias terms, GELU, and CUDA Graph replay.
 - **AMD HIP/ROCm.** Loads HIP and HIPRTC at runtime. It compiles quantized GEMV and batched projection kernels for the detected Wave32 RDNA or Wave64 CDNA device. Operations without a supported HIP kernel use the CPU backend.
-- **OpenCL 1.2+.** Supports 64-token split-K tiled batched prefill, native Q5_K embedding, GEMV, and tiled prefill, fused QKV projections across quantization formats, Q8_1 GEMV, and FlashDecode with direct Q8_1 output. GPU-resident execution includes Qwen3 per-head Q/K normalization and Phi-3 fused QKV layouts. Kernel sizing adapts to `CL_DEVICE_MAX_WORK_GROUP_SIZE` and `CL_DEVICE_LOCAL_MEM_SIZE`. AMD, Mesa, and RustiCL devices use wave-aligned workgroup sizing and relaxed math, with a baseline compiler fallback. The generic implementation supports workgroup limits down to 8 work-items and 3 KiB of local memory.
-- **CPU SIMD.** On x86-64, runtime AVX2, FMA, and F16C detection enables causal attention kernels and 6 × 16 prefill panels for Q4_K, Q6_K, and Q8_0. AVX-512 VNNI accelerates supported quantized dot products. On ARM64, NEON kernels also use the `dotprod` extension when detected. The CPU backend uses an adaptive-spin thread pool for parallel work and includes portable scalar fallbacks.
+- **OpenCL 1.2+.** Supports 64-token split-K tiled batched prefill, native Q5_K embedding, GEMV, and tiled prefill, fused QKV projections across quantization formats, Q8_1 GEMV, and FlashDecode with direct Q8_1 output. GPU-resident execution includes Qwen3 per-head Q/K normalization, Phi-3 fused QKV layouts, and GPT-2 (LayerNorm, learned position embeddings, bias terms, and GELU). Kernel sizing adapts to `CL_DEVICE_MAX_WORK_GROUP_SIZE` and `CL_DEVICE_LOCAL_MEM_SIZE`. AMD, Mesa, and RustiCL devices use wave-aligned workgroup sizing and relaxed math, with a baseline compiler fallback. The generic implementation supports workgroup limits down to 8 work-items and 3 KiB of local memory.
+- **CPU SIMD.** On x86-64, runtime AVX2, FMA, and F16C detection enables causal attention kernels, lossless lazy weight repacking for Q4_K and Q6_K on Linux when sufficient memory is available (bit-identical to raw weights; disable with `SILIEX_CPU_NO_REPACK=1`), and 6 × 16 prefill panels for Q4_K, Q6_K, and Q8_0. AVX-512 VNNI accelerates supported quantized dot products. On ARM64, NEON kernels also use the `dotprod` extension when detected. The CPU backend uses an adaptive-spin thread pool for parallel work and includes portable scalar fallbacks.
 
 `--backend auto` tries CUDA, HIP, OpenCL, and CPU in that order. `--backend cuda` falls back to OpenCL and CPU. `--backend hip` also accepts `rocm` or `amd` and falls back to OpenCL and CPU. `--backend opencl` falls back to CPU. `--backend cpu` skips GPU probing. The CLI reports the selected backend on standard error.
 
@@ -86,6 +86,7 @@ Use `--ctx-size` (`-c`) to set the context length within the model's limit. The 
 - `--json` uses a built-in JSON grammar to constrain decoding. Allow enough output tokens for the value to close.
 - `--self-spec 14` enables LayerSkip self-speculative decoding. It drafts with the first 14 layers and verifies with the full model.
 - `--draft-model` uses a second GGUF to propose tokens that the target model verifies. The models must share token IDs. `--draft-max` sets the maximum proposals per block and defaults to 4.
+- Both `--self-spec` (for dense models) and `--draft-model` support VRAM-resident CUDA verification: plain greedy decoding (`--temp 0` without typical or Mirostat sampling) verifies sequentially on device for bit-exact parity with standard decoding, while stochastic decoding verifies in a single batched pass, using rejection sampling for `--draft-model` and sample-and-match for `--self-spec`.
 - `--kv-dtype` selects `f32`, `f16`, or `q8_0` storage. `--kv-budget` caps the cache in tokens. When the cache fills, H2O (Heavy-Hitter Oracle) eviction uses accumulated attention scores while protecting attention sinks and recent tokens.
 
 Byte-pair encoding (BPE) uses a priority queue for an O(n log n) merge pass.
@@ -150,8 +151,11 @@ The Playground streams chat with a token rate and first-token latency, sampling 
 | `SILIEX_HIP_DEVICE` | Prefer a zero-based HIP device index. |
 | `SILIEX_OPENCL_DEVICE` | Prefer a zero-based OpenCL device index or a case-insensitive device-name substring. |
 | `SILIEX_CUDA_NO_MMA` | Set to disable CUDA Tensor Core kernels. |
-| `SILIEX_CUDA_FP32_ACCUM` | Set to `1` to force FP32 Tensor Core accumulation during CUDA MMA prefill. Unset to restore the default. |
+| `SILIEX_CUDA_FP32_ACCUM` | Set to force FP32 Tensor Core accumulation during CUDA MMA prefill. Unset to restore the default. |
 | `SILIEX_CUDA_NO_GRAPH` | Set to disable CUDA Graph capture and replay. |
+| `SILIEX_CUDA_NO_REPACK` | Set to disable CUDA decode weight repacking for `Q4_K` and `Q6_K`. |
+| `SILIEX_CPU_NO_REPACK` | Set to `1` to disable lossless lazy CPU weight repacking for `Q4_K` and `Q6_K`. |
+| `SILIEX_SPEC_DEBUG` | Set to enable speculative decoding logs (including per-block statistics for `--draft-model`), or set to `2` to also run differential checks against single-token decoding in `--draft-model` mode. |
 
 ## Multi-model benchmarks
 
