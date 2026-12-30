@@ -330,11 +330,17 @@ impl TensorView {
     /// matrices contiguous in the final dimension.
     pub fn expert_slice(&self, expert: usize, rows_per_expert: usize) -> Result<Self> {
         if self.meta.dims.len() != 3 || rows_per_expert == 0 {
-            return err(format!("tensor {} is not a stacked expert matrix", self.meta.name));
+            return err(format!(
+                "tensor {} is not a stacked expert matrix",
+                self.meta.name
+            ));
         }
         let experts = self.meta.dims[2] as usize;
         if expert >= experts || self.meta.dims[1] as usize != rows_per_expert {
-            return err(format!("expert index {expert} out of bounds for tensor {}", self.meta.name));
+            return err(format!(
+                "expert index {expert} out of bounds for tensor {}",
+                self.meta.name
+            ));
         }
         let cols = self.cols();
         let bytes = rows_per_expert
@@ -343,8 +349,14 @@ impl TensorView {
         let start = expert
             .checked_mul(bytes)
             .and_then(|off| self.data_start.checked_add(off))
-            .ok_or_else(|| SiliexError(format!("expert tensor offset overflow: {}", self.meta.name)))?;
-        if start.checked_add(self.data_len - self.data_start.min(self.data_len)).is_none() || expert * bytes + bytes > self.data_len {
+            .ok_or_else(|| {
+                SiliexError(format!("expert tensor offset overflow: {}", self.meta.name))
+            })?;
+        if start
+            .checked_add(self.data_len - self.data_start.min(self.data_len))
+            .is_none()
+            || expert * bytes + bytes > self.data_len
+        {
             return err(format!("expert tensor out of bounds: {}", self.meta.name));
         }
         let mut meta = self.meta.clone();

@@ -2,7 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::dynlib::DynLib;
-use crate::types::{err, DType, Result, TensorView, SiliexError};
+use crate::types::{err, DType, Result, SiliexError, TensorView};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 
@@ -221,7 +221,12 @@ impl HipBackend {
         #[cfg(windows)]
         let hip_names = &[c"amdhip64.dll", c"amdhip64_7.dll", c"amdhip64_6.dll"];
         #[cfg(all(unix, not(target_os = "macos")))]
-        let hip_names = &[c"libamdhip64.so.7", c"libamdhip64.so.6", c"libamdhip64.so.5", c"libamdhip64.so"];
+        let hip_names = &[
+            c"libamdhip64.so.7",
+            c"libamdhip64.so.6",
+            c"libamdhip64.so.5",
+            c"libamdhip64.so",
+        ];
         #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
         let hip_names = &[];
         #[cfg(windows)]
@@ -233,7 +238,12 @@ impl HipBackend {
             c"hiprtc.dll",
         ];
         #[cfg(all(unix, not(target_os = "macos")))]
-        let rtc_names = &[c"libhiprtc.so.7", c"libhiprtc.so.6", c"libhiprtc.so.5", c"libhiprtc.so"];
+        let rtc_names = &[
+            c"libhiprtc.so.7",
+            c"libhiprtc.so.6",
+            c"libhiprtc.so.5",
+            c"libhiprtc.so",
+        ];
         #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
         let rtc_names = &[];
         let hip = DynLib::open(hip_names)?;
@@ -1218,10 +1228,21 @@ impl HipBackend {
         };
         let quant = self.d_x + x_bytes;
         let host_input = unsafe { std::slice::from_raw_parts(input.as_ptr().cast(), x_bytes) };
-        let host_output = unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), out_bytes) };
+        let host_output =
+            unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), out_bytes) };
         if !self.upload_bytes(self.d_x, host_input)
             || !self.launch_quantize(quant, self.d_x, cols as u32, batch as u32)
-            || !self.launch_gemm_batch_dev(self.d_out, weight, w.dtype(), rows, cols, quant, batch, 0, 0)
+            || !self.launch_gemm_batch_dev(
+                self.d_out,
+                weight,
+                w.dtype(),
+                rows,
+                cols,
+                quant,
+                batch,
+                0,
+                0,
+            )
             || !self.download_bytes(host_output, self.d_out)
         {
             return false;

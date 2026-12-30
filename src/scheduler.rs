@@ -56,7 +56,11 @@ pub struct SchedulerRequest {
 }
 
 impl SchedulerRequest {
-    pub fn greedy(prompt_tokens: Vec<u32>, max_tokens: usize, sender: Sender<SchedulerEvent>) -> Self {
+    pub fn greedy(
+        prompt_tokens: Vec<u32>,
+        max_tokens: usize,
+        sender: Sender<SchedulerEvent>,
+    ) -> Self {
         Self::with_params(
             prompt_tokens,
             max_tokens,
@@ -123,7 +127,10 @@ struct Pending {
 
 impl Pending {
     fn new(stops: Vec<String>) -> Self {
-        Self { bytes: Vec::new(), stops }
+        Self {
+            bytes: Vec::new(),
+            stops,
+        }
     }
 
     fn push(&mut self, piece: &[u8]) -> (Vec<u8>, bool) {
@@ -228,7 +235,12 @@ pub struct ContinuousBatchScheduler<'a> {
 }
 
 impl<'a> ContinuousBatchScheduler<'a> {
-    pub fn new(max_batch: usize, kv_dtype: KvDtype, max_ctx: usize, tokenizer: &'a Tokenizer) -> Self {
+    pub fn new(
+        max_batch: usize,
+        kv_dtype: KvDtype,
+        max_ctx: usize,
+        tokenizer: &'a Tokenizer,
+    ) -> Self {
         Self {
             max_batch: max_batch.clamp(1, 16),
             kv_dtype,
@@ -383,7 +395,11 @@ impl<'a> ContinuousBatchScheduler<'a> {
         if len < 2 {
             return;
         }
-        if let Some(existing) = self.prefix_cache.iter().position(|entry| entry.tokens == tokens) {
+        if let Some(existing) = self
+            .prefix_cache
+            .iter()
+            .position(|entry| entry.tokens == tokens)
+        {
             self.prefix_cache.remove(existing);
         }
         while self.prefix_cache.len() >= PREFIX_CACHE_CAPACITY {
@@ -429,7 +445,9 @@ impl<'a> ContinuousBatchScheduler<'a> {
         }
         let prompt_len = request.prompt_tokens.len();
         if prompt_len == 0 {
-            let _ = request.sender.send(SchedulerEvent::Error("prompt has no tokens".into()));
+            let _ = request
+                .sender
+                .send(SchedulerEvent::Error("prompt has no tokens".into()));
             return;
         }
 
@@ -455,7 +473,9 @@ impl<'a> ContinuousBatchScheduler<'a> {
             pos: prompt_len,
             generated: 0,
             input_token: None,
-            phase: SlotPhase::Prefilling { next_offset: reused },
+            phase: SlotPhase::Prefilling {
+                next_offset: reused,
+            },
             cancel: request.cancel,
             cache_evicted: false,
         });
@@ -515,7 +535,9 @@ impl<'a> ContinuousBatchScheduler<'a> {
         report: impl Fn(usize, usize),
     ) -> Result<()> {
         while self.active.len() < self.max_batch {
-            let Some(request) = self.queue.pop_front() else { break };
+            let Some(request) = self.queue.pop_front() else {
+                break;
+            };
             report(self.active.len() + 1, self.queue.len());
             self.admit(model, request);
         }
@@ -634,17 +656,29 @@ pub(crate) mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 32) as u32
         }
         fn f32(&mut self, lo: f32, hi: f32) -> f32 {
             lo + (hi - lo) * (self.next() as f32 / u32::MAX as f32)
         }
     }
-    fn w32(b: &mut Vec<u8>, v: u32) { b.extend_from_slice(&v.to_le_bytes()); }
-    fn w64(b: &mut Vec<u8>, v: u64) { b.extend_from_slice(&v.to_le_bytes()); }
-    fn wf(b: &mut Vec<u8>, v: f32) { b.extend_from_slice(&v.to_le_bytes()); }
-    fn ws(b: &mut Vec<u8>, s: &str) { w64(b, s.len() as u64); b.extend_from_slice(s.as_bytes()); }
+    fn w32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn w64(b: &mut Vec<u8>, v: u64) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn wf(b: &mut Vec<u8>, v: f32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    fn ws(b: &mut Vec<u8>, s: &str) {
+        w64(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    }
 
     fn write_synthetic_gguf(path: &str) {
         const VOCAB: u64 = 64;
@@ -660,7 +694,16 @@ pub(crate) mod tests {
             let n: usize = dims.iter().map(|&d| d as usize).product();
             let norm = name.ends_with("_norm.weight");
             let data = (0..n)
-                .flat_map(|_| fill.unwrap_or_else(|| if norm { rng.f32(0.8, 1.2) } else { rng.f32(-0.08, 0.08) }).to_le_bytes())
+                .flat_map(|_| {
+                    fill.unwrap_or_else(|| {
+                        if norm {
+                            rng.f32(0.8, 1.2)
+                        } else {
+                            rng.f32(-0.08, 0.08)
+                        }
+                    })
+                    .to_le_bytes()
+                })
                 .collect::<Vec<u8>>();
             tensors.push((name, dims, data));
         };
@@ -673,7 +716,11 @@ pub(crate) mod tests {
             tensor(p.clone() + "attn_q.weight", vec![EMBD, HEADS * hd], None);
             tensor(p.clone() + "attn_k.weight", vec![EMBD, KV_HEADS * hd], None);
             tensor(p.clone() + "attn_v.weight", vec![EMBD, KV_HEADS * hd], None);
-            tensor(p.clone() + "attn_output.weight", vec![HEADS * hd, EMBD], None);
+            tensor(
+                p.clone() + "attn_output.weight",
+                vec![HEADS * hd, EMBD],
+                None,
+            );
             tensor(p.clone() + "ffn_norm.weight", vec![EMBD], Some(1.0));
             tensor(p.clone() + "ffn_gate.weight", vec![EMBD, FF], None);
             tensor(p.clone() + "ffn_up.weight", vec![EMBD, FF], None);
@@ -684,9 +731,21 @@ pub(crate) mod tests {
         w32(&mut out, 3);
         w64(&mut out, tensors.len() as u64);
         w64(&mut out, 10);
-        let kvs = |out: &mut Vec<u8>, k: &str, v: &str| { ws(out, k); w32(out, 8); ws(out, v); };
-        let kvu = |out: &mut Vec<u8>, k: &str, v: u32| { ws(out, k); w32(out, 4); w32(out, v); };
-        let kvf = |out: &mut Vec<u8>, k: &str, v: f32| { ws(out, k); w32(out, 6); wf(out, v); };
+        let kvs = |out: &mut Vec<u8>, k: &str, v: &str| {
+            ws(out, k);
+            w32(out, 8);
+            ws(out, v);
+        };
+        let kvu = |out: &mut Vec<u8>, k: &str, v: u32| {
+            ws(out, k);
+            w32(out, 4);
+            w32(out, v);
+        };
+        let kvf = |out: &mut Vec<u8>, k: &str, v: f32| {
+            ws(out, k);
+            w32(out, 6);
+            wf(out, v);
+        };
         kvs(&mut out, "general.architecture", "llama");
         kvs(&mut out, "general.name", "scheduler-synth");
         kvu(&mut out, "llama.context_length", 64);
@@ -700,27 +759,39 @@ pub(crate) mod tests {
         w32(&mut out, 9);
         w32(&mut out, 8);
         w64(&mut out, VOCAB);
-        for i in 0..VOCAB { ws(&mut out, &format!("t{i}")); }
+        for i in 0..VOCAB {
+            ws(&mut out, &format!("t{i}"));
+        }
         let mut offset = 0u64;
         for (name, dims, data) in &tensors {
             ws(&mut out, name);
             w32(&mut out, dims.len() as u32);
-            for &d in dims { w64(&mut out, d); }
+            for &d in dims {
+                w64(&mut out, d);
+            }
             w32(&mut out, DType::F32 as u32);
             w64(&mut out, offset);
             offset += data.len() as u64;
             offset += (32 - offset % 32) % 32;
         }
-        while out.len() % 32 != 0 { out.push(0); }
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
         for (_, _, data) in &tensors {
             out.extend_from_slice(data);
-            while out.len() % 32 != 0 { out.push(0); }
+            while out.len() % 32 != 0 {
+                out.push(0);
+            }
         }
-        std::fs::File::create(path).unwrap().write_all(&out).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .write_all(&out)
+            .unwrap();
     }
 
     pub(crate) fn fixture(name: &str) -> (GgufFile, Tokenizer, Transformer) {
-        let path = std::env::temp_dir().join(format!("siliex_sched_{name}_{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("siliex_sched_{name}_{}.gguf", std::process::id()));
         let path_s = path.to_string_lossy().into_owned();
         write_synthetic_gguf(&path_s);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -775,11 +846,18 @@ pub(crate) mod tests {
         assert_eq!(scheduler.active.len(), 1);
 
         let (tx_b, _rx_b) = mpsc::channel();
-        scheduler.submit(SchedulerRequest::greedy(vec![3, 4, 5, 6, 7, 8, 9, 10], 2, tx_b));
+        scheduler.submit(SchedulerRequest::greedy(
+            vec![3, 4, 5, 6, 7, 8, 9, 10],
+            2,
+            tx_b,
+        ));
         scheduler.tick(&mut model).unwrap();
         assert_eq!(scheduler.active.len(), 2);
         assert_eq!(scheduler.active[0].generated, 3);
-        assert!(matches!(scheduler.active[1].phase, SlotPhase::Prefilling { next_offset: 2 }));
+        assert!(matches!(
+            scheduler.active[1].phase,
+            SlotPhase::Prefilling { next_offset: 2 }
+        ));
         scheduler.run_until_idle(&mut model).unwrap();
         assert!(scheduler.is_idle());
     }
@@ -926,10 +1004,17 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         scheduler.submit(SchedulerRequest::greedy(vec![1, 2, 3], 1, tx));
         scheduler.run_until_idle(&mut model).unwrap();
-        let finished = events(&rx).into_iter().find_map(|event| match event {
-            SchedulerEvent::Finished { reason, completion_tokens, .. } => Some((reason, completion_tokens)),
-            _ => None,
-        }).unwrap();
+        let finished = events(&rx)
+            .into_iter()
+            .find_map(|event| match event {
+                SchedulerEvent::Finished {
+                    reason,
+                    completion_tokens,
+                    ..
+                } => Some((reason, completion_tokens)),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(finished, ("length".to_string(), 1));
     }
 }

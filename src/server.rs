@@ -5,7 +5,9 @@ use crate::gpu_orchestrator::ImagePipelineOrchestrator;
 use crate::grammar::JsonGrammar;
 use crate::photon::PhotonStats;
 use crate::sampler::Sampler;
-use crate::scheduler::{ContinuousBatchScheduler, PrefixCacheMetrics, SchedulerEvent, SchedulerRequest};
+use crate::scheduler::{
+    ContinuousBatchScheduler, PrefixCacheMetrics, SchedulerEvent, SchedulerRequest,
+};
 use crate::tokenizer::{ChatMessage, ChatRole, Tokenizer};
 use crate::transformer::Transformer;
 use crate::types::{KvDtype, Result, SampleParams, SiliexError};
@@ -45,12 +47,19 @@ fn scheduler_telemetry(
     prefix: PrefixCacheMetrics,
 ) {
     if let Ok(mut snapshot) = telemetry.lock() {
-        *snapshot = SchedulerTelemetry { active, queued, prefix };
+        *snapshot = SchedulerTelemetry {
+            active,
+            queued,
+            prefix,
+        };
     }
 }
 
 fn read_scheduler_telemetry(telemetry: &Arc<Mutex<SchedulerTelemetry>>) -> SchedulerTelemetry {
-    telemetry.lock().map(|snapshot| *snapshot).unwrap_or_default()
+    telemetry
+        .lock()
+        .map(|snapshot| *snapshot)
+        .unwrap_or_default()
 }
 
 fn prefix_metrics_json(prefix: PrefixCacheMetrics) -> String {
@@ -88,7 +97,9 @@ impl ImageApi {
             status.moe_hit_rate = model.moe_hit_rate();
             status.photon = model.photon_stats();
         }
-        self.pipeline.partitioner().set_llm_used(model.vram_used_bytes().div_ceil(1024 * 1024))
+        self.pipeline
+            .partitioner()
+            .set_llm_used(model.vram_used_bytes().div_ceil(1024 * 1024))
             .map_err(|error| SiliexError(error.to_string()))
     }
 
@@ -160,7 +171,9 @@ impl<'a> HttpServer<'a> {
             serial_active: AtomicUsize::new(0),
         };
         {
-            let model = self.model.lock()
+            let model = self
+                .model
+                .lock()
                 .map_err(|_| SiliexError("inference engine is unavailable".into()))?;
             api.update_model(&model)?;
         }
@@ -176,7 +189,11 @@ impl<'a> HttpServer<'a> {
         let completions = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             if self.max_batch > 1 {
-                let rx = self.scheduler_rx.lock().ok().and_then(|mut slot| slot.take());
+                let rx = self
+                    .scheduler_rx
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
                 if let Some(rx) = rx {
                     let model = Arc::clone(&self.model);
                     let tokenizer = self.tokenizer;
@@ -186,7 +203,9 @@ impl<'a> HttpServer<'a> {
                     let image_api = self.image_api.clone();
                     let telemetry = Arc::clone(&self.telemetry);
                     std::thread::Builder::new().spawn_scoped(scope, move || {
-                        let context = model.lock().map_err(|_| SiliexError("inference engine is unavailable".into()))
+                        let context = model
+                            .lock()
+                            .map_err(|_| SiliexError("inference engine is unavailable".into()))
                             .and_then(|mut engine| engine.bind_inference_thread());
                         let _context = match context {
                             Ok(context) => context,
@@ -226,7 +245,10 @@ impl<'a> HttpServer<'a> {
                                 scheduler.prefix_cache_metrics(),
                             );
                             if let Some(api) = &image_api {
-                                api.update_counts(scheduler.active_slots(), scheduler.queued_requests());
+                                api.update_counts(
+                                    scheduler.active_slots(),
+                                    scheduler.queued_requests(),
+                                );
                                 if let Err(error) = api.update_model(&engine) {
                                     eprintln!("[server] {error}");
                                 }
@@ -331,7 +353,10 @@ impl<'a> HttpServer<'a> {
                     return send_error(response.stream, "500 Internal Server Error", &e.to_string())
                 }
             };
-            let _active = self.image_api.as_ref().and_then(|api| Slot::acquire(&api.serial_active, 1));
+            let _active = self
+                .image_api
+                .as_ref()
+                .and_then(|api| Slot::acquire(&api.serial_active, 1));
             let mut kv = model.new_kv_cache(self.max_ctx, self.kv_dtype);
             let mut logits = match model.prefill(&tokens, &mut kv) {
                 Ok(logits) => logits.to_vec(),
@@ -408,7 +433,11 @@ impl<'a> HttpServer<'a> {
         let cancel = scheduler_request.cancellation_token();
         let _cancel_on_drop = CancelOnDrop(cancel);
         if self.scheduler_tx.send(scheduler_request).is_err() {
-            return send_error(response.stream, "503 Service Unavailable", "inference queue is unavailable");
+            return send_error(
+                response.stream,
+                "503 Service Unavailable",
+                "inference queue is unavailable",
+            );
         }
         response.start()?;
         let mut streamed_tokens = 0;
@@ -440,7 +469,8 @@ impl<'a> HttpServer<'a> {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return response.inference_error(&SiliexError("inference worker disconnected".into()));
+                    return response
+                        .inference_error(&SiliexError("inference worker disconnected".into()));
                 }
             }
         }
@@ -459,7 +489,10 @@ fn client_disconnected(stream: &mut TcpStream) -> bool {
         || match peeked {
             Ok(0) => true,
             Ok(_) => false,
-            Err(error) => !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            Err(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
         }
 }
 
@@ -556,7 +589,12 @@ fn handle_connection(
                 503 => "Service Unavailable",
                 _ => "Internal Server Error",
             };
-            return send_response(stream, &format!("{code} {reason}"), "application/json", &body);
+            return send_response(
+                stream,
+                &format!("{code} {reason}"),
+                "application/json",
+                &body,
+            );
         }
     }
     match request.path.as_str() {
@@ -695,18 +733,40 @@ impl<'a> CompletionRequest<'a> {
                 }
             };
         }
-        float_param!("temperature", temperature, "temperature must be a finite number");
+        float_param!(
+            "temperature",
+            temperature,
+            "temperature must be a finite number"
+        );
         float_param!("top_p", top_p, "top_p must be a finite number");
         float_param!("min_p", min_p, "min_p must be a finite number");
-        float_param!("repeat_penalty", repeat_penalty, "repeat_penalty must be a finite number");
-        float_param!("frequency_penalty", frequency_penalty, "frequency_penalty must be a finite number");
-        float_param!("presence_penalty", presence_penalty, "presence_penalty must be a finite number");
+        float_param!(
+            "repeat_penalty",
+            repeat_penalty,
+            "repeat_penalty must be a finite number"
+        );
+        float_param!(
+            "frequency_penalty",
+            frequency_penalty,
+            "frequency_penalty must be a finite number"
+        );
+        float_param!(
+            "presence_penalty",
+            presence_penalty,
+            "presence_penalty must be a finite number"
+        );
         int_param!("top_k", top_k, "top_k must be an integer");
-        int_param!("repeat_last_n", repeat_last_n, "repeat_last_n must be an integer");
+        int_param!(
+            "repeat_last_n",
+            repeat_last_n,
+            "repeat_last_n must be an integer"
+        );
         match body.get("seed") {
             None => {}
             Some(Value::Number(value)) => {
-                sample_params.seed = value.parse::<u64>().map_err(|_| "seed must be a nonnegative integer")?;
+                sample_params.seed = value
+                    .parse::<u64>()
+                    .map_err(|_| "seed must be a nonnegative integer")?;
             }
             _ => return Err("seed must be a nonnegative integer"),
         }
@@ -838,7 +898,8 @@ impl GenerationResponse<'_> {
             self.stream.write_all(header.as_bytes())?;
             if self.is_chat {
                 self.stream.write_all(
-                    sse_chunk_with_role("", true, self.model_name, self.created, None, 0, true).as_bytes(),
+                    sse_chunk_with_role("", true, self.model_name, self.created, None, 0, true)
+                        .as_bytes(),
                 )?;
             }
         }
@@ -849,7 +910,15 @@ impl GenerationResponse<'_> {
         if self.streaming {
             if !text.is_empty() {
                 self.stream.write_all(
-                    sse_chunk(text, self.is_chat, self.model_name, self.created, None, completion_tokens).as_bytes(),
+                    sse_chunk(
+                        text,
+                        self.is_chat,
+                        self.model_name,
+                        self.created,
+                        None,
+                        completion_tokens,
+                    )
+                    .as_bytes(),
                 )?;
             }
         } else {
@@ -944,7 +1013,15 @@ fn sse_chunk(
     reason: Option<&str>,
     completion_tokens: usize,
 ) -> String {
-    sse_chunk_with_role(content, is_chat, model, created, reason, completion_tokens, false)
+    sse_chunk_with_role(
+        content,
+        is_chat,
+        model,
+        created,
+        reason,
+        completion_tokens,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -990,7 +1067,10 @@ fn sse_usage_chunk(
     let total_tokens = prompt_tokens + completion_tokens;
     let model = json_escape(model);
     let (id, object) = if is_chat {
-        (format!("chatcmpl-siliex-{created}"), "chat.completion.chunk")
+        (
+            format!("chatcmpl-siliex-{created}"),
+            "chat.completion.chunk",
+        )
     } else {
         (format!("cmpl-siliex-{created}"), "text_completion.chunk")
     };
@@ -1055,22 +1135,28 @@ mod tests {
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle_connection(&mut stream, "test-model", None, &Arc::new(Mutex::new(SchedulerTelemetry::default())), |stream, request, is_chat| {
-                    assert!(is_chat);
-                    let Prompt::Chat(messages) = request.prompt else {
-                        panic!("expected chat messages");
-                    };
-                    assert_eq!(messages.len(), 2);
-                    assert_eq!(messages[0].role, ChatRole::System);
-                    assert_eq!(messages[1].role, ChatRole::User);
-                    assert_eq!(messages[1].content, "hello\n😀");
-                    assert_eq!(request.max_tokens, 42);
-                    assert_eq!(request.sample_params.temperature, 0.25);
-                    assert!(request.stream && request.json_mode);
-                    assert_eq!(request.stop, ["END", "終"]);
-                    let chunk = sse_chunk("hello\nworld", true, "test-model", 123, None, 3);
-                    send_response(stream, "200 OK", "text/event-stream", &chunk)
-                })
+                handle_connection(
+                    &mut stream,
+                    "test-model",
+                    None,
+                    &Arc::new(Mutex::new(SchedulerTelemetry::default())),
+                    |stream, request, is_chat| {
+                        assert!(is_chat);
+                        let Prompt::Chat(messages) = request.prompt else {
+                            panic!("expected chat messages");
+                        };
+                        assert_eq!(messages.len(), 2);
+                        assert_eq!(messages[0].role, ChatRole::System);
+                        assert_eq!(messages[1].role, ChatRole::User);
+                        assert_eq!(messages[1].content, "hello\n😀");
+                        assert_eq!(request.max_tokens, 42);
+                        assert_eq!(request.sample_params.temperature, 0.25);
+                        assert!(request.stream && request.json_mode);
+                        assert_eq!(request.stop, ["END", "終"]);
+                        let chunk = sse_chunk("hello\nworld", true, "test-model", 123, None, 3);
+                        send_response(stream, "200 OK", "text/event-stream", &chunk)
+                    },
+                )
                 .unwrap();
             });
             let mut client = TcpStream::connect(addr).unwrap();
@@ -1154,11 +1240,24 @@ mod tests {
     fn playground_contains_local_api_and_telemetry_controls() {
         let html = playground_html();
         for marker in [
-            "/v1/chat/completions", "siliex_completion_tokens", "response_format",
-            "chat-temperature", "chat-tokens", "chat-json", "512x512", "768x768",
-            "1024x1024", "/v1/images/models", "/v1/images/models/select",
-            "/v1/images/generations", "report.summary", "data:image/png;base64,",
-            "/v1/gpu/status", "bar-llm", "bar-image", "bar-free",
+            "/v1/chat/completions",
+            "siliex_completion_tokens",
+            "response_format",
+            "chat-temperature",
+            "chat-tokens",
+            "chat-json",
+            "512x512",
+            "768x768",
+            "1024x1024",
+            "/v1/images/models",
+            "/v1/images/models/select",
+            "/v1/images/generations",
+            "report.summary",
+            "data:image/png;base64,",
+            "/v1/gpu/status",
+            "bar-llm",
+            "bar-image",
+            "bar-free",
             "photon_live_kv_compression_ratio",
         ] {
             assert!(html.contains(marker), "missing {marker}");
@@ -1314,11 +1413,18 @@ mod tests {
         let usage = sse_usage_chunk(true, "test-model", 9, 11, 5);
         assert!(usage.starts_with("data: {"));
         assert!(usage.contains(r#""choices":[]"#));
-        assert!(usage.contains(r#""usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}"#));
-        assert!(inject_prefix_metrics(r#"{"x":1}"#.into(), PrefixCacheMetrics { hits: 2, saved_tokens: 9, entries: 1 })
-            .contains(r#""prefix_cache_saved_tokens":9"#));
+        assert!(usage
+            .contains(r#""usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}"#));
+        assert!(inject_prefix_metrics(
+            r#"{"x":1}"#.into(),
+            PrefixCacheMetrics {
+                hits: 2,
+                saved_tokens: 9,
+                entries: 1
+            }
+        )
+        .contains(r#""prefix_cache_saved_tokens":9"#));
     }
-
 
     #[test]
     fn tcp_half_close_is_detected_for_cancellation_polling() {
@@ -1336,5 +1442,4 @@ mod tests {
         }
         panic!("closed peer was not detected");
     }
-
 }

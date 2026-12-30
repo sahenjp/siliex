@@ -542,20 +542,28 @@ impl OpenClBackend {
                 let name = Self::device_string(fns, dev, CL_DEVICE_NAME)
                     .unwrap_or_else(|| "unknown OpenCL GPU".into());
                 let vendor = Self::device_string(fns, dev, CL_DEVICE_VENDOR)
-                    .unwrap_or_default().to_ascii_lowercase();
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 let amd_wave = ["amd", "advanced micro devices", "mesa", "rusticl"]
                     .iter()
                     .any(|marker| vendor.contains(marker))
                     .then(|| {
-                        let rdna = ["gfx10", "gfx11", "gfx12", "rdna", "rx 5", "rx 6", "rx 7", "rx 9"];
+                        let rdna = [
+                            "gfx10", "gfx11", "gfx12", "rdna", "rx 5", "rx 6", "rx 7", "rx 9",
+                        ];
                         let name = name.to_ascii_lowercase();
                         Self::device_u32(fns, dev, CL_DEVICE_WAVEFRONT_WIDTH_AMD)
                             .filter(|wave| matches!(wave, 32 | 64))
-                            .map_or_else(|| if rdna.iter().any(|marker| name.contains(marker)) {
-                                32
-                            } else {
-                                64
-                            }, |wave| wave as usize)
+                            .map_or_else(
+                                || {
+                                    if rdna.iter().any(|marker| name.contains(marker)) {
+                                        32
+                                    } else {
+                                        64
+                                    }
+                                },
+                                |wave| wave as usize,
+                            )
                     });
                 let total_mem =
                     Self::device_u64(fns, dev, CL_DEVICE_GLOBAL_MEM_SIZE).unwrap_or(0) as usize;
@@ -569,7 +577,8 @@ impl OpenClBackend {
                     name,
                     total_mem,
                     max_alloc: Self::device_u64(fns, dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE)
-                        .and_then(|size| usize::try_from(size).ok()).unwrap_or(total_mem),
+                        .and_then(|size| usize::try_from(size).ok())
+                        .unwrap_or(total_mem),
                     max_workgroup,
                     amd_wave,
                     local_mem,
@@ -679,7 +688,9 @@ impl OpenClBackend {
         fns: &OpenClFns,
         profiling: bool,
     ) -> Option<DeviceRuntime> {
-        let target = info.amd_wave.map_or(info.max_workgroup, |wave| info.max_workgroup.min(2 * wave));
+        let target = info
+            .amd_wave
+            .map_or(info.max_workgroup, |wave| info.max_workgroup.min(2 * wave));
         let mut workgroup_size = choose_workgroup(target, info.local_mem);
         if workgroup_size == 0 {
             return None;
@@ -707,8 +718,11 @@ impl OpenClBackend {
             return None;
         }
         while workgroup_size > 0 {
-            let Some((prog, kernels)) = Self::build_kernels(ctx, info, fns, workgroup_size, info.amd_wave)
-                .or_else(|| info.amd_wave.and_then(|_| Self::build_kernels(ctx, info, fns, workgroup_size, None)))
+            let Some((prog, kernels)) =
+                Self::build_kernels(ctx, info, fns, workgroup_size, info.amd_wave).or_else(|| {
+                    info.amd_wave
+                        .and_then(|_| Self::build_kernels(ctx, info, fns, workgroup_size, None))
+                })
             else {
                 workgroup_size /= 2;
                 continue;
@@ -867,7 +881,11 @@ impl OpenClBackend {
         }
         let mut kernels: Vec<ClKernel> = Vec::with_capacity(KERNELS.len());
         for &(id, name) in KERNELS {
-            if (!gemm && matches!(id, Kernel::Q4kGemm | Kernel::Q5kGemm | Kernel::Q6kGemm | Kernel::Q8Gemm))
+            if (!gemm
+                && matches!(
+                    id,
+                    Kernel::Q4kGemm | Kernel::Q5kGemm | Kernel::Q6kGemm | Kernel::Q8Gemm
+                ))
                 || (!decode && matches!(id, Kernel::FlashDecode))
             {
                 kernels.push(std::ptr::null_mut());
@@ -967,13 +985,8 @@ impl OpenClBackend {
             return false;
         }
         let mut err = 0;
-        let new_mem = (self.fns.create_buffer)(
-            self.ctx,
-            flags,
-            bytes,
-            std::ptr::null_mut(),
-            &mut err,
-        );
+        let new_mem =
+            (self.fns.create_buffer)(self.ctx, flags, bytes, std::ptr::null_mut(), &mut err);
         if err != CL_SUCCESS || new_mem.is_null() {
             return false;
         }
@@ -1235,7 +1248,8 @@ impl OpenClBackend {
                 0,
                 std::ptr::null(),
                 std::ptr::null_mut(),
-            ) == CL_SUCCESS && (self.fns.finish)(self.queue) == CL_SUCCESS
+            ) == CL_SUCCESS
+                && (self.fns.finish)(self.queue) == CL_SUCCESS
         }
     }
 
@@ -1589,7 +1603,14 @@ impl OpenClBackend {
         )
     }
 
-    pub fn launch_add_pos_emb(&self, x: usize, pos: usize, cols: usize, batch: usize, base: usize) -> bool {
+    pub fn launch_add_pos_emb(
+        &self,
+        x: usize,
+        pos: usize,
+        cols: usize,
+        batch: usize,
+        base: usize,
+    ) -> bool {
         use Arg::*;
         self.dispatch(
             Kernel::AddPos,
@@ -1646,14 +1667,27 @@ impl OpenClBackend {
     }
 
     pub fn split_qkv(
-        &self, [q, k, v]: [usize; 3], packed: usize, q_dim: usize, kv_dim: usize, batch: usize,
+        &self,
+        [q, k, v]: [usize; 3],
+        packed: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        batch: usize,
     ) -> bool {
         use Arg::*;
         self.dispatch(
             Kernel::SplitQkv,
             batch * (q_dim + 2 * kv_dim),
             self.workgroup_size,
-            &[Mem(q), Mem(k), Mem(v), Mem(packed), U32(q_dim as u32), U32(kv_dim as u32), U32(batch as u32)],
+            &[
+                Mem(q),
+                Mem(k),
+                Mem(v),
+                Mem(packed),
+                U32(q_dim as u32),
+                U32(kv_dim as u32),
+                U32(batch as u32),
+            ],
         )
     }
 
@@ -1794,7 +1828,11 @@ impl OpenClBackend {
         };
         let fused = if hd.is_multiple_of(32) { quant } else { 0 };
         let launched = if decode {
-            let value_parts = if parts == 1 && hd.is_multiple_of(64) { 2 } else { 1 };
+            let value_parts = if parts == 1 && hd.is_multiple_of(64) {
+                2
+            } else {
+                1
+            };
             self.dispatch(
                 Kernel::FlashDecode,
                 nh * wg * parts * value_parts,
@@ -1858,9 +1896,10 @@ impl OpenClBackend {
                     U32((batch * nh) as u32),
                     U32(hd as u32),
                 ],
-            ) {
-                return false;
-            }
+            )
+        {
+            return false;
+        }
         fused != 0 || quant == 0 || self.launch_quantize(quant, out, nh * hd, batch)
     }
 
@@ -2027,14 +2066,27 @@ impl OpenClBackend {
         }
         if matches!(
             dtype,
-            DType::Q8_0 | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::IQ4_NL | DType::MXFP4
+            DType::Q8_0
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::IQ4_NL
+                | DType::MXFP4
         ) && !cols.is_multiple_of(32)
         {
             return false;
         }
         if matches!(
             dtype,
-            DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS | DType::TQ1_0 | DType::TQ2_0
+            DType::Q2_K
+                | DType::Q3_K
+                | DType::Q4_K
+                | DType::Q5_K
+                | DType::Q6_K
+                | DType::IQ4_XS
+                | DType::TQ1_0
+                | DType::TQ2_0
         ) && !cols.is_multiple_of(256)
         {
             return false;
@@ -2194,9 +2246,7 @@ mod tests {
         let min = f32_to_f16_scalar(0.001).to_le_bytes();
         for block in weights.chunks_exact_mut(dtype.type_bytes()) {
             match dtype {
-                DType::Q5_0 | DType::IQ4_NL | DType::IQ4_XS => {
-                    block[..2].copy_from_slice(&scale)
-                }
+                DType::Q5_0 | DType::IQ4_NL | DType::IQ4_XS => block[..2].copy_from_slice(&scale),
                 DType::Q4_1 | DType::Q5_1 => {
                     block[..2].copy_from_slice(&scale);
                     block[2..4].copy_from_slice(&min);
@@ -2433,7 +2483,10 @@ mod tests {
             let mut got_embed = vec![0.0; cols];
             assert!(ocl.finish_logits(&mut got_embed, embedded));
             for (got, want) in got_embed.iter().zip(&weights[cols..2 * cols]) {
-                assert!((got - want).abs() < 1e-6, "{dtype:?} embed: {got} vs {want}");
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{dtype:?} embed: {got} vs {want}"
+                );
             }
             let w = ocl.get_or_upload_weight(tensor).unwrap();
             let mut max_error = 0.0f32;
@@ -2481,7 +2534,12 @@ mod tests {
                 };
                 assert_eq!(read, CL_SUCCESS);
                 let mut qx = Vec::with_capacity(x.len());
-                for (raw, original) in blocks.as_chunks::<Q8_1_BYTES>().0.iter().zip(x.as_chunks::<32>().0) {
+                for (raw, original) in blocks
+                    .as_chunks::<Q8_1_BYTES>()
+                    .0
+                    .iter()
+                    .zip(x.as_chunks::<32>().0)
+                {
                     let d = f32::from_ne_bytes(raw[..4].try_into().unwrap());
                     let s = f32::from_ne_bytes(raw[4..8].try_into().unwrap());
                     let mut sum = 0i32;

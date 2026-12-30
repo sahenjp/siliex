@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use crate::gguf::{GgufFile, GgufValType};
 use crate::quant::dequantize_row;
 use crate::types::{DType, TensorMeta};
@@ -7,6 +6,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_VERSION: u32 = 3;
@@ -340,8 +340,11 @@ impl PhotonKvCompactor {
         } else {
             self.ends[self.next_chunk - 1]
         };
-        chunk_end.saturating_add(self.chunk_size).saturating_add(self.local_window)
-            .saturating_sub(tokens).max(1)
+        chunk_end
+            .saturating_add(self.chunk_size)
+            .saturating_add(self.local_window)
+            .saturating_sub(tokens)
+            .max(1)
     }
 
     pub(crate) fn compact(&mut self, tokens: usize) -> Option<Range<usize>> {
@@ -766,11 +769,7 @@ impl<R: Read> HeaderReader<R> {
         Self { inner, pos: 0 }
     }
 
-    fn read_exact(
-        &mut self,
-        buf: &mut [u8],
-        record: Option<&mut Vec<u8>>,
-    ) -> Result<(), String> {
+    fn read_exact(&mut self, buf: &mut [u8], record: Option<&mut Vec<u8>>) -> Result<(), String> {
         self.inner
             .read_exact(buf)
             .map_err(|e| format!("failed to read GGUF header: {e}"))?;

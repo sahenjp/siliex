@@ -92,7 +92,12 @@ mod checks {
             bsum: qs.iter().map(|&q| i32::from(q)).sum(),
             qs,
         });
-        for (i, w) in weights.as_chunks_mut::<Q8_0_BLOCK_BYTES>().0.iter_mut().enumerate() {
+        for (i, w) in weights
+            .as_chunks_mut::<Q8_0_BLOCK_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             put_f16(w, 0, i as f32 + 1.0);
         }
         assert_eq!(
@@ -356,7 +361,11 @@ mod checks {
 
     fn extra_quant_block(dtype: DType, rng: &mut Lcg) -> (Vec<u8>, Vec<f32>) {
         let mut block = vec![0; dtype.type_bytes()];
-        let d = if rng.next().is_multiple_of(2) { 0.03125 } else { 0.0625 };
+        let d = if rng.next().is_multiple_of(2) {
+            0.03125
+        } else {
+            0.0625
+        };
         let mut values = vec![0.0; dtype.block_size()];
         match dtype {
             DType::Q4_1 | DType::Q5_0 | DType::Q5_1 => {
@@ -383,8 +392,12 @@ mod checks {
                 put_f16(&mut block, 80, d);
                 put_f16(&mut block, 82, dmin);
                 for (chunk, weights) in values.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-                    for (pair, pair_weights) in weights.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                        for (half, weights) in pair_weights.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    for (pair, pair_weights) in
+                        weights.as_chunks_mut::<32>().0.iter_mut().enumerate()
+                    {
+                        for (half, weights) in
+                            pair_weights.as_chunks_mut::<16>().0.iter_mut().enumerate()
+                        {
                             let scale = rng.byte() & 15;
                             let min = rng.byte() & 15;
                             block[chunk * 8 + pair * 2 + half] = scale | (min << 4);
@@ -961,7 +974,13 @@ mod checks {
         const N_LAYER: u64 = 4;
         const N_HEAD: u64 = 4;
         const N_KV: u64 = 2;
-        let arch = if qwen3 { "qwen3" } else if gemma2 { "gemma2" } else { "llama" };
+        let arch = if qwen3 {
+            "qwen3"
+        } else if gemma2 {
+            "gemma2"
+        } else {
+            "llama"
+        };
         let hd = if qwen3 { 32 } else { embd / N_HEAD };
         let q_dim = N_HEAD * hd;
         let kv_dim = N_KV * hd;
@@ -980,8 +999,13 @@ mod checks {
                 (0..n)
                     .flat_map(|_| {
                         fill.unwrap_or_else(|| {
-                            if norm { rng.f32(0.8, 1.2) } else { rng.f32(-0.08, 0.08) }
-                        }).to_le_bytes()
+                            if norm {
+                                rng.f32(0.8, 1.2)
+                            } else {
+                                rng.f32(-0.08, 0.08)
+                            }
+                        })
+                        .to_le_bytes()
                     })
                     .collect()
             } else if qwen3 {
@@ -996,9 +1020,16 @@ mod checks {
                     })
                     .collect()
             } else {
-                (0..n / dtype.block_size()).flat_map(|_| extra_quant_block(dtype, &mut rng).0).collect()
+                (0..n / dtype.block_size())
+                    .flat_map(|_| extra_quant_block(dtype, &mut rng).0)
+                    .collect()
             };
-            TSpec { name, dims, dtype, data }
+            TSpec {
+                name,
+                dims,
+                dtype,
+                data,
+            }
         };
         let mut tensors = vec![
             make_t("token_embd.weight".into(), vec![embd, VOCAB], None),
@@ -1033,8 +1064,16 @@ mod checks {
                 tensors.push(make_t(p.clone() + "attn_k_norm.weight", vec![hd], None));
             }
             if gemma2 {
-                tensors.push(make_t(p.clone() + "post_attention_norm.weight", vec![embd], Some(1.0)));
-                tensors.push(make_t(p.clone() + "post_ffw_norm.weight", vec![embd], Some(1.0)));
+                tensors.push(make_t(
+                    p.clone() + "post_attention_norm.weight",
+                    vec![embd],
+                    Some(1.0),
+                ));
+                tensors.push(make_t(
+                    p.clone() + "post_ffw_norm.weight",
+                    vec![embd],
+                    Some(1.0),
+                ));
             }
             tensors.push(make_t(p.clone() + "ffn_norm.weight", vec![embd], Some(1.0)));
             tensors.push(make_t(p.clone() + "ffn_gate.weight", vec![embd, FF], None));
@@ -1076,10 +1115,22 @@ mod checks {
         kv_u32(&mut buf, &format!("{arch}.context_length"), context);
         kv_u32(&mut buf, &format!("{arch}.embedding_length"), embd as u32);
         kv_u32(&mut buf, &format!("{arch}.block_count"), N_LAYER as u32);
-        kv_u32(&mut buf, &format!("{arch}.attention.head_count"), N_HEAD as u32);
-        kv_u32(&mut buf, &format!("{arch}.attention.head_count_kv"), N_KV as u32);
+        kv_u32(
+            &mut buf,
+            &format!("{arch}.attention.head_count"),
+            N_HEAD as u32,
+        );
+        kv_u32(
+            &mut buf,
+            &format!("{arch}.attention.head_count_kv"),
+            N_KV as u32,
+        );
         kv_u32(&mut buf, &format!("{arch}.feed_forward_length"), FF as u32);
-        kv_f32(&mut buf, &format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+        kv_f32(
+            &mut buf,
+            &format!("{arch}.attention.layer_norm_rms_epsilon"),
+            1e-5,
+        );
         if gemma2 {
             kv_u32(&mut buf, "gemma2.attention.sliding_window", 8);
             kv_f32(&mut buf, "gemma2.attention.logit_softcapping", 30.0);
@@ -1125,8 +1176,6 @@ mod checks {
             .write_all(&buf)
             .unwrap();
     }
-
-
 
     #[test]
     fn test_attention_logit_softcapping() {
@@ -1247,7 +1296,6 @@ mod checks {
         std::fs::remove_file(path).unwrap();
     }
 
-
     #[test]
     fn test_gemma2_post_norms_and_softcapping() {
         let path = std::env::temp_dir().join("siliex_synth_gemma2_rs.gguf");
@@ -1272,7 +1320,10 @@ mod checks {
         for (pos, &token) in prompt.iter().enumerate() {
             sequential = model.forward(token, pos, &mut kv).unwrap().to_vec();
         }
-        assert!(batched.iter().zip(&sequential).all(|(a,b)| (a-b).abs() < 2e-4));
+        assert!(batched
+            .iter()
+            .zip(&sequential)
+            .all(|(a, b)| (a - b).abs() < 2e-4));
         drop((model, gguf));
         std::fs::remove_file(path).unwrap();
     }
@@ -1295,12 +1346,18 @@ mod checks {
         if has_cuda {
             assert!(summary.contains("resident layers 4/4"), "{summary}");
         } else {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "{summary}");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "{summary}"
+            );
         }
         let opencl_summary = opencl.backend_summary();
         let has_opencl = opencl_summary.starts_with("OpenCL");
         if has_opencl {
-            assert!(opencl_summary.contains("resident layers 4/4"), "{opencl_summary}");
+            assert!(
+                opencl_summary.contains("resident layers 4/4"),
+                "{opencl_summary}"
+            );
         }
 
         let mut cpu_kv = cpu.new_kv_cache(64, KvDtype::F16);
@@ -1308,11 +1365,17 @@ mod checks {
         let mut opencl_kv = opencl.new_kv_cache(64, KvDtype::F16);
         let prompt: Vec<_> = (0..33).map(|i| (i * 13 + 5) % 64).collect();
         let compare = |stage, len, expected: &[f32], actual: &[f32]| {
-            let max_error = expected.iter().zip(actual).map(|(a, b)| (a - b).abs())
+            let max_error = expected
+                .iter()
+                .zip(actual)
+                .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
             assert!(actual.iter().all(|a| a.is_finite()));
             eprintln!("{stage}, {len} prompt tokens: max logit error {max_error}");
-            assert!(max_error < 0.03, "{stage}, {len} prompt tokens: max logit error {max_error}");
+            assert!(
+                max_error < 0.03,
+                "{stage}, {len} prompt tokens: max logit error {max_error}"
+            );
         };
         for len in [1, 5, 17, 33] {
             cpu_kv.clear();
@@ -1349,11 +1412,17 @@ mod checks {
         use crate::photon::PhotonConfig;
 
         for dtype in [KvDtype::F32, KvDtype::F16, KvDtype::Q8_0] {
-            let mut cache = KvCache::with_compaction(2, 2, 2, 64, dtype, Some(PhotonConfig::default()));
+            let mut cache =
+                KvCache::with_compaction(2, 2, 2, 64, dtype, Some(PhotonConfig::default()));
             for pos in 0..24 {
                 let value = (pos + 1) as f32;
                 for layer in 0..2 {
-                    cache.append(layer, pos, &[1.0, 1.0, 2.0, 2.0], &[value, value, 2.0 * value, 2.0 * value]);
+                    cache.append(
+                        layer,
+                        pos,
+                        &[1.0, 1.0, 2.0, 2.0],
+                        &[value, value, 2.0 * value, 2.0 * value],
+                    );
                 }
                 cache.record_token(pos, 1);
                 if pos == 22 {
@@ -1366,7 +1435,10 @@ mod checks {
                 let mut output = [0.0; 2];
                 cache.flash_attend_head(1, 1, 24, start, &[1.0, 1.0], 0.5, &mut output);
                 for value in output {
-                    assert!((value - expected).abs() < 0.2, "{dtype:?}: {value} vs {expected}");
+                    assert!(
+                        (value - expected).abs() < 0.2,
+                        "{dtype:?}: {value} vs {expected}"
+                    );
                 }
             }
         }
@@ -1378,16 +1450,23 @@ mod checks {
         use crate::photon::{convert_gguf_to_photon, PhotonConvertOptions};
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("siliex_photon_input_{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("siliex_photon_input_{}.gguf", std::process::id()));
         let converted = path.with_extension("photon.gguf");
         synthetic_dense_gguf_impl(&path.to_string_lossy(), DType::F32, false, false, 128, 99);
         convert_gguf_to_photon(&path, &converted, PhotonConvertOptions::default()).unwrap();
         for (gguf_path, flag) in [(&path, true), (&converted, false)] {
             let gguf = GgufFile::open(gguf_path.to_string_lossy()).unwrap();
-            let mut model = Transformer::with_options(&gguf, 2, BackendKind::Cpu, TransformerOptions {
-                photon_compact: flag,
-                ..TransformerOptions::default()
-            }).unwrap();
+            let mut model = Transformer::with_options(
+                &gguf,
+                2,
+                BackendKind::Cpu,
+                TransformerOptions {
+                    photon_compact: flag,
+                    ..TransformerOptions::default()
+                },
+            )
+            .unwrap();
             let prompt: Vec<u32> = (0..48).map(|i| 1 + (i * 7) % 60).collect();
             let mut batch = model.new_kv_cache(64, KvDtype::F16);
             let batch_logits = model.prefill(&prompt, &mut batch).unwrap().to_vec();
@@ -1401,13 +1480,19 @@ mod checks {
                 let logits = model.forward(token, pos, &mut serial).unwrap();
                 assert!(logits.iter().all(|value| value.is_finite()));
                 if pos + 1 == prompt.len() {
-                    assert!(logits.iter().zip(&batch_logits).all(|(a, b)| (a - b).abs() < 4e-4));
+                    assert!(logits
+                        .iter()
+                        .zip(&batch_logits)
+                        .all(|(a, b)| (a - b).abs() < 4e-4));
                 }
             }
             serial.truncate(23);
             let replayed = model.forward(prompt[23], 23, &mut serial).unwrap().to_vec();
             let fresh = model.prefill(&prompt[..24], &mut batch).unwrap();
-            assert!(fresh.iter().zip(&replayed).all(|(a, b)| (a - b).abs() < 4e-4));
+            assert!(fresh
+                .iter()
+                .zip(&replayed)
+                .all(|(a, b)| (a - b).abs() < 4e-4));
             assert_eq!(serial.active_kv_entries(), 21);
             let mut token = 1;
             for pos in 24..105 {
@@ -1428,17 +1513,24 @@ mod checks {
         use crate::backend::BackendKind;
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("siliex_cuda_hybrid_{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("siliex_cuda_hybrid_{}.gguf", std::process::id()));
         let path_str = path.to_string_lossy();
         synthetic_dense_gguf(&path_str, DType::Q8_0, true);
         let gguf = GgufFile::open(path_str).unwrap();
-        let opts = TransformerOptions { context_size: Some(64), ..TransformerOptions::default() };
+        let opts = TransformerOptions {
+            context_size: Some(64),
+            ..TransformerOptions::default()
+        };
         let mut full = Transformer::with_options(&gguf, 1, BackendKind::Cuda, opts).unwrap();
         let summary = full.backend_summary();
         if !summary.ends_with(", MMA prefill") {
             drop((full, gguf));
             std::fs::remove_file(path).unwrap();
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "{summary}");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "{summary}"
+            );
             return;
         }
         let prompt: Vec<_> = (0..64).map(|i| (i * 13 + 5) % 64).collect();
@@ -1457,11 +1549,17 @@ mod checks {
         // This cap fits the synthetic model, full KV cache, rolling arena, and
         // only part of the packed projections.
         let limit = 640 * 1024;
-        let opts = TransformerOptions { vram_limit_bytes: Some(limit), ..opts };
+        let opts = TransformerOptions {
+            vram_limit_bytes: Some(limit),
+            ..opts
+        };
         let mut hybrid = Transformer::with_options(&gguf, 1, BackendKind::Cuda, opts).unwrap();
         let summary = hybrid.backend_summary();
         let used = hybrid.vram_used_bytes();
-        assert!(summary.ends_with(", MMA prefill (hybrid pack)"), "{summary}, {used} bytes");
+        assert!(
+            summary.ends_with(", MMA prefill (hybrid pack)"),
+            "{summary}, {used} bytes"
+        );
         assert!(used <= limit, "{used} bytes exceeds {limit}");
         let actual = prefill(&mut hybrid);
         drop((hybrid, gguf));
@@ -1475,7 +1573,8 @@ mod checks {
         use crate::backend::BackendKind;
         use crate::transformer::TransformerOptions;
 
-        let path = std::env::temp_dir().join(format!("siliex_cuda_batch_{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("siliex_cuda_batch_{}.gguf", std::process::id()));
         let path_s = path.to_string_lossy();
         synthetic_dense_gguf(&path_s, DType::Q8_0, true);
         let gguf = GgufFile::open(&path_s).unwrap();
@@ -1483,43 +1582,78 @@ mod checks {
             &gguf,
             1,
             BackendKind::Cuda,
-            TransformerOptions { cuda_batch_slots: 8, ..TransformerOptions::default() },
-        ).unwrap();
+            TransformerOptions {
+                cuda_batch_slots: 8,
+                ..TransformerOptions::default()
+            },
+        )
+        .unwrap();
         if !model.backend_summary().starts_with("CUDA") {
             assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none());
         } else {
             assert!(model.backend_summary().contains("8 CUDA decode slots"));
             for slots in [2, 4, 8] {
                 let prompts: Vec<Vec<u32>> = (0..slots)
-                    .map(|slot| (0..5 + slot).map(|t| 1 + (t * 7 + slot * 13) % 61).collect())
+                    .map(|slot| {
+                        (0..5 + slot)
+                            .map(|t| 1 + (t * 7 + slot * 13) % 61)
+                            .collect()
+                    })
                     .collect();
-                let mut independent: Vec<_> = (0..slots).map(|_| model.new_kv_cache(64, KvDtype::F16)).collect();
-                let mut batched: Vec<_> = (0..slots).map(|_| model.new_batch_kv_cache(64, KvDtype::F16)).collect();
-                for ((base, slot), prompt) in independent.iter_mut().zip(&mut batched).zip(&prompts) {
+                let mut independent: Vec<_> = (0..slots)
+                    .map(|_| model.new_kv_cache(64, KvDtype::F16))
+                    .collect();
+                let mut batched: Vec<_> = (0..slots)
+                    .map(|_| model.new_batch_kv_cache(64, KvDtype::F16))
+                    .collect();
+                for ((base, slot), prompt) in independent.iter_mut().zip(&mut batched).zip(&prompts)
+                {
                     assert!(!slot.cpu_only());
                     model.prefill(prompt, base).unwrap();
                     model.prefill(prompt, slot).unwrap();
                 }
                 for offset in 0..3 {
-                    let mut tokens: Vec<_> = (0..slots).map(|slot| 1 + (slot * 11 + offset * 3) % 61).collect();
-                    let mut positions: Vec<_> = prompts.iter().map(|prompt| prompt.len() + offset as usize).collect();
-                    let expected: Vec<_> = independent.iter_mut().zip(&tokens).zip(&positions)
+                    let mut tokens: Vec<_> = (0..slots)
+                        .map(|slot| 1 + (slot * 11 + offset * 3) % 61)
+                        .collect();
+                    let mut positions: Vec<_> = prompts
+                        .iter()
+                        .map(|prompt| prompt.len() + offset as usize)
+                        .collect();
+                    let expected: Vec<_> = independent
+                        .iter_mut()
+                        .zip(&tokens)
+                        .zip(&positions)
                         .map(|((kv, &token), &pos)| model.forward(token, pos, kv).unwrap().to_vec())
                         .collect();
                     let mut refs: Vec<_> = batched.iter_mut().collect();
-                    let actual = model.forward_batch_decode(&tokens, &positions, &mut refs).unwrap();
-                    let greedy: Vec<_> = actual.as_chunks::<64>().0.iter()
-                        .map(|row| crate::sampler::Sampler::argmax(row)).rev().collect();
+                    let actual = model
+                        .forward_batch_decode(&tokens, &positions, &mut refs)
+                        .unwrap();
+                    let greedy: Vec<_> = actual
+                        .as_chunks::<64>()
+                        .0
+                        .iter()
+                        .map(|row| crate::sampler::Sampler::argmax(row))
+                        .rev()
+                        .collect();
                     for (actual, expected) in actual.as_chunks::<64>().0.iter().zip(&expected) {
-                        let error = actual.iter().zip(expected)
+                        let error = actual
+                            .iter()
+                            .zip(expected)
                             .map(|(actual, expected)| (actual - expected).abs())
                             .fold(0.0_f32, f32::max);
-                        assert!(error < 0.03, "position {positions:?}, max logit error {error}");
+                        assert!(
+                            error < 0.03,
+                            "position {positions:?}, max logit error {error}"
+                        );
                     }
                     refs.reverse();
                     tokens.reverse();
                     positions.reverse();
-                    let actual = model.forward_batch_greedy(&tokens, &positions, &mut refs).unwrap();
+                    let actual = model
+                        .forward_batch_greedy(&tokens, &positions, &mut refs)
+                        .unwrap();
                     assert_eq!(actual, greedy);
                 }
                 drop(batched.remove(0));
@@ -1900,13 +2034,27 @@ mod checks {
 
     #[test]
     fn test_gpu_resident_architecture_matrix() {
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Llama));
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Qwen2));
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Qwen3));
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Mistral));
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Phi3));
-        assert!(!crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Gemma));
-        assert!(crate::transformer::gpu_resident_arch_supported(crate::types::ModelArch::Gpt2));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Llama
+        ));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Qwen2
+        ));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Qwen3
+        ));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Mistral
+        ));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Phi3
+        ));
+        assert!(!crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Gemma
+        ));
+        assert!(crate::transformer::gpu_resident_arch_supported(
+            crate::types::ModelArch::Gpt2
+        ));
     }
 
     #[test]
@@ -1945,43 +2093,127 @@ mod checks {
         let q_dim = N_HEAD * (EMBD / N_HEAD);
         let kv_dim = N_KV * (EMBD / N_HEAD);
         let f32_bytes = |n: usize, salt: u32| -> Vec<u8> {
-            (0..n).flat_map(|i| {
-                let v = (((i as u32 * 37 + salt * 11) % 97) as f32 - 48.0) / 700.0;
-                v.to_le_bytes()
-            }).collect()
+            (0..n)
+                .flat_map(|i| {
+                    let v = (((i as u32 * 37 + salt * 11) % 97) as f32 - 48.0) / 700.0;
+                    v.to_le_bytes()
+                })
+                .collect()
         };
-        let norm_bytes = |n: usize| -> Vec<u8> {
-            (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
-        };
+        let norm_bytes =
+            |n: usize| -> Vec<u8> { (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect() };
         let mut tensors = vec![
-            TSpec { name: "token_embd.weight".into(), dims: vec![EMBD, VOCAB], dtype: DType::F32, data: f32_bytes((EMBD*VOCAB) as usize, 1) },
-            TSpec { name: "output_norm.weight".into(), dims: vec![EMBD], dtype: DType::F32, data: norm_bytes(EMBD as usize) },
-            TSpec { name: "output.weight".into(), dims: vec![EMBD, VOCAB], dtype: DType::F32, data: f32_bytes((EMBD*VOCAB) as usize, 2) },
+            TSpec {
+                name: "token_embd.weight".into(),
+                dims: vec![EMBD, VOCAB],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * VOCAB) as usize, 1),
+            },
+            TSpec {
+                name: "output_norm.weight".into(),
+                dims: vec![EMBD],
+                dtype: DType::F32,
+                data: norm_bytes(EMBD as usize),
+            },
+            TSpec {
+                name: "output.weight".into(),
+                dims: vec![EMBD, VOCAB],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * VOCAB) as usize, 2),
+            },
         ];
         for l in 0..N_LAYER {
             let p = format!("blk.{l}.");
-            tensors.push(TSpec{name:p.clone()+"attn_norm.weight",dims:vec![EMBD],dtype:DType::F32,data:norm_bytes(EMBD as usize)});
-            tensors.push(TSpec{name:p.clone()+"attn_q.weight",dims:vec![EMBD,q_dim],dtype:DType::F32,data:f32_bytes((EMBD*q_dim) as usize,3)});
-            tensors.push(TSpec{name:p.clone()+"attn_k.weight",dims:vec![EMBD,kv_dim],dtype:DType::F32,data:f32_bytes((EMBD*kv_dim) as usize,4)});
-            tensors.push(TSpec{name:p.clone()+"attn_v.weight",dims:vec![EMBD,kv_dim],dtype:DType::F32,data:f32_bytes((EMBD*kv_dim) as usize,5)});
-            tensors.push(TSpec{name:p.clone()+"attn_output.weight",dims:vec![q_dim,EMBD],dtype:DType::F32,data:f32_bytes((q_dim*EMBD) as usize,6)});
-            tensors.push(TSpec{name:p.clone()+"ffn_norm.weight",dims:vec![EMBD],dtype:DType::F32,data:norm_bytes(EMBD as usize)});
-            tensors.push(TSpec{name:p.clone()+"ffn_gate_inp.weight",dims:vec![EMBD,N_EXPERT],dtype:DType::F32,data:f32_bytes((EMBD*N_EXPERT) as usize,7)});
-            let expert_bytes = |kind: u32, e: u64, n: usize| f32_bytes(n, 100 + kind * 20 + e as u32);
+            tensors.push(TSpec {
+                name: p.clone() + "attn_norm.weight",
+                dims: vec![EMBD],
+                dtype: DType::F32,
+                data: norm_bytes(EMBD as usize),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "attn_q.weight",
+                dims: vec![EMBD, q_dim],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * q_dim) as usize, 3),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "attn_k.weight",
+                dims: vec![EMBD, kv_dim],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * kv_dim) as usize, 4),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "attn_v.weight",
+                dims: vec![EMBD, kv_dim],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * kv_dim) as usize, 5),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "attn_output.weight",
+                dims: vec![q_dim, EMBD],
+                dtype: DType::F32,
+                data: f32_bytes((q_dim * EMBD) as usize, 6),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "ffn_norm.weight",
+                dims: vec![EMBD],
+                dtype: DType::F32,
+                data: norm_bytes(EMBD as usize),
+            });
+            tensors.push(TSpec {
+                name: p.clone() + "ffn_gate_inp.weight",
+                dims: vec![EMBD, N_EXPERT],
+                dtype: DType::F32,
+                data: f32_bytes((EMBD * N_EXPERT) as usize, 7),
+            });
+            let expert_bytes =
+                |kind: u32, e: u64, n: usize| f32_bytes(n, 100 + kind * 20 + e as u32);
             let cat = |kind: u32, n_one: usize| {
                 let mut out = Vec::new();
-                for e in 0..N_EXPERT { out.extend_from_slice(&expert_bytes(kind, e, n_one)); }
+                for e in 0..N_EXPERT {
+                    out.extend_from_slice(&expert_bytes(kind, e, n_one));
+                }
                 out
             };
             if stacked {
-                tensors.push(TSpec{name:p.clone()+"ffn_gate_exps.weight",dims:vec![EMBD,EFF,N_EXPERT],dtype:DType::F32,data:cat(0,(EMBD*EFF) as usize)});
-                tensors.push(TSpec{name:p.clone()+"ffn_up_exps.weight",dims:vec![EMBD,EFF,N_EXPERT],dtype:DType::F32,data:cat(1,(EMBD*EFF) as usize)});
-                tensors.push(TSpec{name:p.clone()+"ffn_down_exps.weight",dims:vec![EFF,EMBD,N_EXPERT],dtype:DType::F32,data:cat(2,(EFF*EMBD) as usize)});
+                tensors.push(TSpec {
+                    name: p.clone() + "ffn_gate_exps.weight",
+                    dims: vec![EMBD, EFF, N_EXPERT],
+                    dtype: DType::F32,
+                    data: cat(0, (EMBD * EFF) as usize),
+                });
+                tensors.push(TSpec {
+                    name: p.clone() + "ffn_up_exps.weight",
+                    dims: vec![EMBD, EFF, N_EXPERT],
+                    dtype: DType::F32,
+                    data: cat(1, (EMBD * EFF) as usize),
+                });
+                tensors.push(TSpec {
+                    name: p.clone() + "ffn_down_exps.weight",
+                    dims: vec![EFF, EMBD, N_EXPERT],
+                    dtype: DType::F32,
+                    data: cat(2, (EFF * EMBD) as usize),
+                });
             } else {
                 for e in 0..N_EXPERT {
-                    tensors.push(TSpec{name:format!("{p}ffn_gate.{e}.weight"),dims:vec![EMBD,EFF],dtype:DType::F32,data:expert_bytes(0,e,(EMBD*EFF) as usize)});
-                    tensors.push(TSpec{name:format!("{p}ffn_up.{e}.weight"),dims:vec![EMBD,EFF],dtype:DType::F32,data:expert_bytes(1,e,(EMBD*EFF) as usize)});
-                    tensors.push(TSpec{name:format!("{p}ffn_down.{e}.weight"),dims:vec![EFF,EMBD],dtype:DType::F32,data:expert_bytes(2,e,(EFF*EMBD) as usize)});
+                    tensors.push(TSpec {
+                        name: format!("{p}ffn_gate.{e}.weight"),
+                        dims: vec![EMBD, EFF],
+                        dtype: DType::F32,
+                        data: expert_bytes(0, e, (EMBD * EFF) as usize),
+                    });
+                    tensors.push(TSpec {
+                        name: format!("{p}ffn_up.{e}.weight"),
+                        dims: vec![EMBD, EFF],
+                        dtype: DType::F32,
+                        data: expert_bytes(1, e, (EMBD * EFF) as usize),
+                    });
+                    tensors.push(TSpec {
+                        name: format!("{p}ffn_down.{e}.weight"),
+                        dims: vec![EFF, EMBD],
+                        dtype: DType::F32,
+                        data: expert_bytes(2, e, (EFF * EMBD) as usize),
+                    });
                 }
             }
         }
@@ -2014,19 +2246,30 @@ mod checks {
         for t in &tensors {
             wstr(&mut buf, &t.name);
             wu32(&mut buf, t.dims.len() as u32);
-            for &d in &t.dims { wu64(&mut buf, d); }
+            for &d in &t.dims {
+                wu64(&mut buf, d);
+            }
             wu32(&mut buf, t.dtype as u32);
             wu64(&mut buf, offset);
             offset += t.data.len() as u64;
             let rem = offset % 32;
-            if rem != 0 { offset += 32 - rem; }
+            if rem != 0 {
+                offset += 32 - rem;
+            }
         }
-        while buf.len() % 32 != 0 { buf.push(0); }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
         for t in &tensors {
             buf.extend_from_slice(&t.data);
-            while buf.len() % 32 != 0 { buf.push(0); }
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
         }
-        std::fs::File::create(path).unwrap().write_all(&buf).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .write_all(&buf)
+            .unwrap();
     }
 
     #[test]
@@ -2071,7 +2314,10 @@ mod checks {
         }
         assert_eq!(logits[0].len(), logits[1].len());
         for (i, (&a, &b)) in logits[0].iter().zip(&logits[1]).enumerate() {
-            assert!((a - b).abs() < 2e-4, "layout logits differ at {i}: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 2e-4,
+                "layout logits differ at {i}: {a} vs {b}"
+            );
         }
     }
 
@@ -2099,7 +2345,10 @@ mod checks {
                 let tok = Sampler::argmax(&logits);
                 out.push(tok);
                 if step + 1 < 8 {
-                    logits = model.forward(tok, prompt.len() + step, &mut kv).unwrap().to_vec();
+                    logits = model
+                        .forward(tok, prompt.len() + step, &mut kv)
+                        .unwrap()
+                        .to_vec();
                 }
             }
             references.push(out);
@@ -2157,7 +2406,10 @@ mod checks {
         )
         .unwrap();
         if !standard.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
         let mut history = prompt.clone();
@@ -2200,14 +2452,20 @@ mod checks {
             KvDtype::F16,
         )
         .unwrap();
-        assert!(decoder.device_verify(), "device-resident verification expected");
+        assert!(
+            decoder.device_verify(),
+            "device-resident verification expected"
+        );
         let mut actual = Vec::new();
         while actual.len() < count {
             let block = decoder.step(count - actual.len(), |_| false).unwrap();
             assert!(!block.is_empty());
             actual.extend_from_slice(block);
         }
-        assert_eq!(actual, reference, "greedy tokens must match standard generation");
+        assert_eq!(
+            actual, reference,
+            "greedy tokens must match standard generation"
+        );
         assert_eq!(
             decoder.accepted(),
             decoder.drafted(),
@@ -2254,7 +2512,10 @@ mod checks {
         )
         .unwrap();
         if !standard.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
         let mut history = prompt.clone();
@@ -2297,14 +2558,20 @@ mod checks {
             KvDtype::F16,
         )
         .unwrap();
-        assert!(decoder.device_verify(), "device-resident verification expected");
+        assert!(
+            decoder.device_verify(),
+            "device-resident verification expected"
+        );
         let mut actual = Vec::new();
         while actual.len() < count {
             let block = decoder.step(count - actual.len(), |_| false).unwrap();
             assert!(!block.is_empty());
             actual.extend_from_slice(block);
         }
-        assert_eq!(actual, reference, "greedy tokens must match standard generation");
+        assert_eq!(
+            actual, reference,
+            "greedy tokens must match standard generation"
+        );
         assert_eq!(
             decoder.accepted(),
             0,
@@ -2335,15 +2602,14 @@ mod checks {
         };
         let count = 24;
 
-        let mut model = Transformer::with_options(
-            &gguf,
-            1,
-            BackendKind::Cuda,
-            TransformerOptions::default(),
-        )
-        .unwrap();
+        let mut model =
+            Transformer::with_options(&gguf, 1, BackendKind::Cuda, TransformerOptions::default())
+                .unwrap();
         if !model.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
 
@@ -2395,7 +2661,10 @@ mod checks {
             }
             next_tok = *batch.last().unwrap_or(&next_tok);
         }
-        assert_eq!(actual, reference, "LayerSkip tokens must match standard generation");
+        assert_eq!(
+            actual, reference,
+            "LayerSkip tokens must match standard generation"
+        );
         assert!(
             !kv.cpu_only(),
             "LayerSkip verification must stay device-resident"
@@ -2435,7 +2704,10 @@ mod checks {
         )
         .unwrap();
         if !target.backend_summary().starts_with("CUDA") {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
         let mut draft = Transformer::with_options(
@@ -2455,7 +2727,10 @@ mod checks {
             KvDtype::F16,
         )
         .unwrap();
-        assert!(decoder.device_verify(), "device-resident verification expected");
+        assert!(
+            decoder.device_verify(),
+            "device-resident verification expected"
+        );
         let mut actual = Vec::new();
         while actual.len() < count {
             let block = decoder.step(count - actual.len(), |_| false).unwrap();
@@ -2471,9 +2746,4 @@ mod checks {
         let _ = std::fs::remove_file(&target_path);
         let _ = std::fs::remove_file(&draft_path);
     }
-
 }
-
-
-
-

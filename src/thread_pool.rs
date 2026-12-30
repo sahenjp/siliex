@@ -128,11 +128,7 @@ impl Shared {
 
         self.park.sleeping.fetch_add(1, Ordering::SeqCst);
         {
-            let mut guard = self
-                .park
-                .park_mu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.park.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             while self.hot.gen.load(Ordering::SeqCst) == seen
                 && !self.hot.stop.load(Ordering::Acquire)
             {

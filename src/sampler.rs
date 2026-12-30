@@ -354,8 +354,8 @@ impl Sampler {
             .draw_candidate(sum)
             .expect("retained Mirostat candidate");
         let surprise = f64::from(sum).log2() - f64::from(weight).log2();
-        self.mirostat_mu -= f64::from(self.config.mirostat_eta)
-            * (surprise - f64::from(self.config.mirostat_tau));
+        self.mirostat_mu -=
+            f64::from(self.config.mirostat_eta) * (surprise - f64::from(self.config.mirostat_tau));
         token
     }
 
@@ -442,24 +442,39 @@ mod tests {
     use crate::types::SampleParams;
     use std::collections::HashMap;
 
-    fn reference_sample(params: SampleParams, logits: &mut [f32], history: &[u32], rng_state: &mut u64) -> u32 {
+    fn reference_sample(
+        params: SampleParams,
+        logits: &mut [f32],
+        history: &[u32],
+        rng_state: &mut u64,
+    ) -> u32 {
         let n = logits.len();
         if !history.is_empty()
             && (params.repeat_penalty != 1.0
                 || params.frequency_penalty != 0.0
                 || params.presence_penalty != 0.0)
         {
-            let window = if params.repeat_last_n > 0 { params.repeat_last_n as usize } else { history.len() };
+            let window = if params.repeat_last_n > 0 {
+                params.repeat_last_n as usize
+            } else {
+                history.len()
+            };
             let start = history.len().saturating_sub(window);
             let mut counts = HashMap::<u32, usize>::new();
             for &tok in &history[start..] {
                 *counts.entry(tok).or_insert(0) += 1;
             }
             for (tok, cnt) in counts {
-                if tok as usize >= n { continue; }
+                if tok as usize >= n {
+                    continue;
+                }
                 let l = &mut logits[tok as usize];
                 if params.repeat_penalty != 1.0 {
-                    *l = if *l > 0.0 { *l / params.repeat_penalty } else { *l * params.repeat_penalty };
+                    *l = if *l > 0.0 {
+                        *l / params.repeat_penalty
+                    } else {
+                        *l * params.repeat_penalty
+                    };
                 }
                 *l -= params.frequency_penalty * cnt as f32 + params.presence_penalty;
             }
@@ -468,8 +483,12 @@ mod tests {
             return Sampler::argmax(logits);
         }
         let inv_temp = 1.0 / params.temperature;
-        for l in logits.iter_mut() { *l *= inv_temp; }
-        let mut cand: Vec<(f32, u32)> = logits.iter().enumerate()
+        for l in logits.iter_mut() {
+            *l *= inv_temp;
+        }
+        let mut cand: Vec<(f32, u32)> = logits
+            .iter()
+            .enumerate()
             .filter(|(_, v)| v.is_finite())
             .map(|(i, &v)| (v, i as u32))
             .collect();
@@ -483,11 +502,15 @@ mod tests {
             c.0 = (c.0 - top_logit).exp();
             sum += c.0;
         }
-        for c in cand.iter_mut() { c.0 /= sum; }
+        for c in cand.iter_mut() {
+            c.0 /= sum;
+        }
         if params.min_p > 0.0 && cand.len() > 1 {
             let thresh = cand[0].0 * params.min_p;
             let mut keep = 1usize;
-            while keep < cand.len() && cand[keep].0 >= thresh { keep += 1; }
+            while keep < cand.len() && cand[keep].0 >= thresh {
+                keep += 1;
+            }
             cand.truncate(keep);
         }
         if params.top_p > 0.0 && params.top_p < 1.0 && cand.len() > 1 {
@@ -496,7 +519,9 @@ mod tests {
             while keep < cand.len() {
                 cum += cand[keep].0;
                 keep += 1;
-                if cum >= params.top_p { break; }
+                if cum >= params.top_p {
+                    break;
+                }
             }
             cand.truncate(keep.max(1));
         }
@@ -511,7 +536,9 @@ mod tests {
         let mut acc = 0.0f32;
         for c in &cand {
             acc += c.0;
-            if acc >= r { return c.1; }
+            if acc >= r {
+                return c.1;
+            }
         }
         cand.last().map(|c| c.1).unwrap_or(0)
     }
@@ -548,7 +575,10 @@ mod tests {
             let mut rng = 99;
             let expected = reference_sample(params, &mut b, &history, &mut rng);
             let got = sampler.sample(&mut a, &history);
-            assert_eq!(got, expected, "n={n} top_k={top_k} min_p={min_p} top_p={top_p}");
+            assert_eq!(
+                got, expected,
+                "n={n} top_k={top_k} min_p={min_p} top_p={top_p}"
+            );
             assert_eq!(a, b);
             let cap = sampler.candidates.capacity();
             assert!(cap >= n);
@@ -699,7 +729,10 @@ mod tests {
                 ..SampleParams::default()
             };
             let mut sampler = Sampler::with_config(params, config);
-            assert_eq!(sampler.sample(&mut [f32::NEG_INFINITY, 1.0, f32::NAN], &[]), 1);
+            assert_eq!(
+                sampler.sample(&mut [f32::NEG_INFINITY, 1.0, f32::NAN], &[]),
+                1
+            );
             assert!(sampler.mirostat_mu.is_finite());
 
             let params = SampleParams {
@@ -729,7 +762,10 @@ mod tests {
         let mut b = original.clone();
         let mut sampler = Sampler::new(params.clone());
         let mut rng = 42;
-        assert_eq!(sampler.sample(&mut a, &history), reference_sample(params, &mut b, &history, &mut rng));
+        assert_eq!(
+            sampler.sample(&mut a, &history),
+            reference_sample(params, &mut b, &history, &mut rng)
+        );
         assert_eq!(a, b);
     }
 }

@@ -1,7 +1,3 @@
-use std::io::Write;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
 use siliex::backend::BackendKind;
 use siliex::gguf::GgufFile;
 use siliex::gpu_orchestrator::{parse_gpu_orchestrator_cli, ImagePipelineOrchestrator};
@@ -14,9 +10,14 @@ use siliex::transformer::{
     GpuLayers, SelfSpeculativeDecoder, SpeculativeDecoder, Transformer, TransformerOptions,
 };
 use siliex::types::{KvDtype, Result, SampleParams, SiliexError};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 fn print_usage() {
-    print!(r"siliex  |  Local GGUF inference and image generation
+    print!(
+        r"siliex  |  Local GGUF inference and image generation
 
 Usage: siliex <command> [options]
 
@@ -85,7 +86,8 @@ PHOTON conversion:
   --levels <N>                Hierarchy levels (default 2)
   --local-window <N>          Dense recent-token window (default 16)
   --no-recgen                 Disable recursive generation metadata
-");
+"
+    );
 }
 
 fn main() {
@@ -112,7 +114,9 @@ fn real_main() -> Result<()> {
     }
     let cmd = args[1].as_str();
     if matches!(cmd, "info" | "bench" | "run" | "serve" | "photon-convert")
-        && args.get(2).is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        && args
+            .get(2)
+            .is_some_and(|arg| matches!(arg.as_str(), "-h" | "--help"))
     {
         print_usage();
         return Ok(());
@@ -156,7 +160,8 @@ fn real_main() -> Result<()> {
             "-m" | "--model" => model_path = next_val()?,
             "-o" | "--output" if cmd == "photon-convert" => output_path = next_val()?,
             "--chunk-size" | "--levels" | "--local-window" if cmd == "photon-convert" => {
-                let value = next_val()?.parse()
+                let value = next_val()?
+                    .parse()
                     .map_err(|_| SiliexError(format!("invalid {a} value")))?;
                 match a {
                     "--chunk-size" => conversion.chunk_size = value,
@@ -176,8 +181,9 @@ fn real_main() -> Result<()> {
             "-p" | "--prompt" => prompt = next_val()?,
             "-f" | "--file" if cmd == "run" => {
                 let path = next_val()?;
-                prompt = std::fs::read_to_string(&path)
-                    .map_err(|err| SiliexError(format!("cannot read prompt file {path:?}: {err}")))?;
+                prompt = std::fs::read_to_string(&path).map_err(|err| {
+                    SiliexError(format!("cannot read prompt file {path:?}: {err}"))
+                })?;
                 if prompt.ends_with('\n') {
                     prompt.pop();
                 }
@@ -220,9 +226,11 @@ fn real_main() -> Result<()> {
                     .map_err(|_| SiliexError("invalid thread count".into()))?
             }
             "-c" | "--ctx-size" | "--ctx" => {
-                options.context_size = Some(next_val()?.parse().map_err(|_| {
-                    SiliexError("invalid context length".into())
-                })?);
+                options.context_size = Some(
+                    next_val()?
+                        .parse()
+                        .map_err(|_| SiliexError("invalid context length".into()))?,
+                );
             }
             "-ngl" | "--gpu-layers" => {
                 let value = next_val()?;
@@ -230,7 +238,9 @@ fn real_main() -> Result<()> {
                     "all" => GpuLayers::All,
                     "auto" => GpuLayers::Auto,
                     _ => GpuLayers::Count(value.parse().map_err(|_| {
-                        SiliexError("GPU layer count must be a nonnegative integer, all, or auto".into())
+                        SiliexError(
+                            "GPU layer count must be a nonnegative integer, all, or auto".into(),
+                        )
                     })?),
                 };
             }
@@ -325,11 +335,21 @@ fn real_main() -> Result<()> {
         if output_path.is_empty() {
             return Err(SiliexError("missing output path (-o <output.gguf>)".into()));
         }
-        let report = photon::convert_gguf_to_photon(Path::new(&model_path), Path::new(&output_path), conversion)
-            .map_err(SiliexError)?;
-        println!("Tensors: {} -> {}", report.input_tensors, report.output_tensors);
+        let report = photon::convert_gguf_to_photon(
+            Path::new(&model_path),
+            Path::new(&output_path),
+            conversion,
+        )
+        .map_err(SiliexError)?;
+        println!(
+            "Tensors: {} -> {}",
+            report.input_tensors, report.output_tensors
+        );
         println!("Bytes:   {} -> {}", report.input_bytes, report.output_bytes);
-        println!("Theoretical PHOTON KV reduction: {:.2}x", report.theoretical_kv_reduction);
+        println!(
+            "Theoretical PHOTON KV reduction: {:.2}x",
+            report.theoretical_kv_reduction
+        );
         return Ok(());
     }
     let gguf = GgufFile::open(&model_path)?;
@@ -382,7 +402,8 @@ fn real_main() -> Result<()> {
             };
             let mut kv = model.new_kv_cache(bench_context, kv_dtype);
             let prompt_toks = vec![1u32; pp];
-            let profile_cpu = (backend_kind == BackendKind::Cpu || options.gpu_layers == GpuLayers::Count(0))
+            let profile_cpu = (backend_kind == BackendKind::Cpu
+                || options.gpu_layers == GpuLayers::Count(0))
                 && std::env::var_os("SILIEX_CPU_PROFILE").is_some_and(|v| v == "1");
             if profile_cpu {
                 siliex::cpu_profile::begin();
@@ -397,7 +418,7 @@ fn real_main() -> Result<()> {
 
             let mut tok = 1u32;
             let mut pos = prompt_toks.len();
-            
+
             let tg_sec = if batch == 1 {
                 let t2 = Instant::now();
                 for _ in 0..tg {
@@ -455,19 +476,31 @@ fn real_main() -> Result<()> {
         "serve" => {
             let image_options = parse_gpu_orchestrator_cli(&image_args)
                 .map_err(|error| SiliexError(error.to_string()))?;
-            options.vram_limit_bytes = Some(image_options.config.llm_reserved_mb.checked_mul(1024 * 1024)
-                .ok_or_else(|| SiliexError("LLM VRAM budget exceeds the platform size limit".into()))?);
+            options.vram_limit_bytes = Some(
+                image_options
+                    .config
+                    .llm_reserved_mb
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| {
+                        SiliexError("LLM VRAM budget exceeds the platform size limit".into())
+                    })?,
+            );
             options.cuda_batch_slots = max_batch;
-            let images = Arc::new(ImagePipelineOrchestrator::new(image_options.config)
-                .map_err(|error| SiliexError(error.to_string()))?);
+            let images = Arc::new(
+                ImagePipelineOrchestrator::new(image_options.config)
+                    .map_err(|error| SiliexError(error.to_string()))?,
+            );
             for spec in image_options.models {
-                images.register_model(spec).map_err(|error| SiliexError(error.to_string()))?;
+                images
+                    .register_model(spec)
+                    .map_err(|error| SiliexError(error.to_string()))?;
             }
             let tokenizer = Tokenizer::from_gguf(&gguf)?;
             let mut model = Transformer::with_options(&gguf, n_threads, backend_kind, options)?;
             eprintln!("[backend] {}", model.backend_summary());
             let context = cache_capacity(&model);
-            let server = HttpServer::new_batched(&mut model, &tokenizer, kv_dtype, context, max_batch);
+            let server =
+                HttpServer::new_batched(&mut model, &tokenizer, kv_dtype, context, max_batch);
             server.with_image_pipeline(images)?.serve(&host, port)
         }
         "run" => {
@@ -475,7 +508,9 @@ fn real_main() -> Result<()> {
             let mut model = Transformer::with_options(&gguf, n_threads, backend_kind, options)?;
             eprintln!("[backend] {}", model.backend_summary());
             if self_spec > 0 && !json_mode && model.photon_config().is_some() {
-                return Err(SiliexError("LayerSkip and PHOTON cannot share the same decoding session".into()));
+                return Err(SiliexError(
+                    "LayerSkip and PHOTON cannot share the same decoding session".into(),
+                ));
             }
             let mut tokens = tokenizer.encode_prompt(&prompt, &system_prompt);
             if tokens.is_empty() {
@@ -502,7 +537,7 @@ fn real_main() -> Result<()> {
                     &draft_gguf,
                     n_threads,
                     backend_kind,
-                    draft_options.clone(),
+                    draft_options,
                 ) {
                     Ok(draft) => draft,
                     Err(_) if backend_kind == BackendKind::Cuda => Transformer::with_options(
@@ -628,11 +663,17 @@ fn real_main() -> Result<()> {
             let tg_time = tg_start.elapsed().as_secs_f64();
             if model.photon_config().is_some() {
                 let stats = model.photon_stats();
-                eprintln!("\n[PHOTON] tokens={}, RecGen steps={}, hierarchical entries={}, ratio={:.2}x",
-                    stats.tokens_processed, stats.recgen_steps, stats.coarse_kv_entries,
-                    stats.kv_compression_ratio);
-                eprintln!("[PHOTON KV] dense_tokens={}, active_kv_entries={}, compression={:.2}x",
-                    stats.dense_tokens, stats.active_kv_entries, stats.live_kv_compression_ratio);
+                eprintln!(
+                    "\n[PHOTON] tokens={}, RecGen steps={}, hierarchical entries={}, ratio={:.2}x",
+                    stats.tokens_processed,
+                    stats.recgen_steps,
+                    stats.coarse_kv_entries,
+                    stats.kv_compression_ratio
+                );
+                eprintln!(
+                    "[PHOTON KV] dense_tokens={}, active_kv_entries={}, compression={:.2}x",
+                    stats.dense_tokens, stats.active_kv_entries, stats.live_kv_compression_ratio
+                );
             }
             report_run(tokens.len(), generated, pp_time, tg_time);
             Ok(())

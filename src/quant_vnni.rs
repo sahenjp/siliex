@@ -36,12 +36,7 @@ pub(super) unsafe fn dot_32<const Q: u8>(w: &[u8], x: &[ActQ8_0], nb: usize) -> 
 }
 
 #[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512bw,avx512vl")]
-pub(super) unsafe fn dot_q8_0_2rows(
-    w0: &[u8],
-    w1: &[u8],
-    x: &[ActQ8_0],
-    nb: usize,
-) -> (f32, f32) {
+pub(super) unsafe fn dot_q8_0_2rows(w0: &[u8], w1: &[u8], x: &[ActQ8_0], nb: usize) -> (f32, f32) {
     let zero = _mm256_setzero_si256();
     let bias = _mm256_set1_epi8(i8::MIN);
     let mut acc0 = _mm256_setzero_ps();

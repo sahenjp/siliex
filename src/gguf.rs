@@ -1,7 +1,7 @@
 use crate::quant::dequantize_row;
 use crate::types::{
     DType, FfnActivation, ModelArch, ModelConfig, MoeRouting, NormKind, PosEmbKind, Result,
-    RopeScalingType, TensorMeta, TensorView, SiliexError,
+    RopeScalingType, SiliexError, TensorMeta, TensorView,
 };
 use std::collections::HashMap;
 #[cfg(any(unix, windows))]
@@ -486,11 +486,15 @@ impl<'a> Cursor<'a> {
                     GgufValType::Int64 => {
                         GgufValue::I64Array(self.read_elements(cnt, Self::read_i64)?)
                     }
-                    GgufValType::Bool if GEMMA3_SWA_PATTERN_KEYS.contains(&key)
-                        || key.ends_with(".attention.recurrent_layers")
-                        || key.ends_with(".attention.sliding_window_pattern") => GgufValue::U64Array(
-                        self.read_elements(cnt, |c| c.read_u8().map(u64::from))?,
-                    ),
+                    GgufValType::Bool
+                        if GEMMA3_SWA_PATTERN_KEYS.contains(&key)
+                            || key.ends_with(".attention.recurrent_layers")
+                            || key.ends_with(".attention.sliding_window_pattern") =>
+                    {
+                        GgufValue::U64Array(
+                            self.read_elements(cnt, |c| c.read_u8().map(u64::from))?,
+                        )
+                    }
                     GgufValType::Uint32 => GgufValue::U64Array(
                         self.read_elements(cnt, |c| c.read_u32().map(u64::from))?,
                     ),
@@ -637,7 +641,9 @@ impl GgufFile {
                     .and_then(|name| name.split_once('.'))
                     .and_then(|(_, name)| name.strip_prefix("ffn_gate."))
                     .and_then(|name| name.strip_suffix(".weight"))
-                    .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+                    .is_some_and(|index| {
+                        !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+                    })
             })
     }
 
@@ -711,7 +717,9 @@ impl GgufFile {
             "command-r" | "cohere2" => Some(ModelArch::CommandR),
             "olmo" | "olmoe" => Some(ModelArch::Olmo),
             "olmo2" => Some(ModelArch::Olmo2),
-            "granite" | "granitemoe" | "granitehybrid" | "granitemoehybrid" => Some(ModelArch::Granite),
+            "granite" | "granitemoe" | "granitehybrid" | "granitemoehybrid" => {
+                Some(ModelArch::Granite)
+            }
             "minicpm" | "minicpm3" => Some(ModelArch::Minicpm),
             "phi2" => Some(ModelArch::Phi2),
             "starcoder2" => Some(ModelArch::Starcoder2),
@@ -758,8 +766,7 @@ impl GgufFile {
             }
         };
         let kv_bool = |suffix: &str, default: bool| {
-            find_kv(suffix)
-                .map_or(default, |v| v.as_bool(v.as_u64(u64::from(default)) != 0))
+            find_kv(suffix).map_or(default, |v| v.as_bool(v.as_u64(u64::from(default)) != 0))
         };
         cfg.context_length = kv_u64("context_length", 2048) as usize;
         cfg.n_embd = kv_u64("embedding_length", 0) as usize;
@@ -857,7 +864,9 @@ impl GgufFile {
         );
         cfg.sliding_window = kv_u64("attention.sliding_window", 0) as usize;
         if cfg.arch == ModelArch::Gemma3 {
-            let pattern = GEMMA3_SWA_PATTERN_KEYS.iter().find_map(|key| self.get_kv(key));
+            let pattern = GEMMA3_SWA_PATTERN_KEYS
+                .iter()
+                .find_map(|key| self.get_kv(key));
             if let Some(pattern) = pattern {
                 cfg.sliding_window_pattern = pattern.as_u64(6) as usize;
                 cfg.sliding_window_layers = match pattern {
@@ -872,7 +881,8 @@ impl GgufFile {
             } else {
                 0.0
             };
-            cfg.attention_scale = kv_f32("attention.scale", kv_f32("attention_scale", default_scale));
+            cfg.attention_scale =
+                kv_f32("attention.scale", kv_f32("attention_scale", default_scale));
         }
         cfg.n_expert = kv_u64("expert_count", 0) as usize;
         cfg.n_expert_used = kv_u64("expert_used_count", 0) as usize;
@@ -1357,8 +1367,6 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-
-
     struct MetaBuilder {
         bytes: Vec<u8>,
         entries: u64,
@@ -1385,21 +1393,24 @@ mod tests {
 
         fn string(&mut self, key: &str, value: &str) {
             string_bytes(&mut self.bytes, key);
-            self.bytes.extend_from_slice(&(GgufValType::String as u32).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(GgufValType::String as u32).to_le_bytes());
             string_bytes(&mut self.bytes, value);
             self.entries += 1;
         }
 
         fn u32(&mut self, key: &str, value: u32) {
             string_bytes(&mut self.bytes, key);
-            self.bytes.extend_from_slice(&(GgufValType::Uint32 as u32).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(GgufValType::Uint32 as u32).to_le_bytes());
             self.bytes.extend_from_slice(&value.to_le_bytes());
             self.entries += 1;
         }
 
         fn f32(&mut self, key: &str, value: f32) {
             string_bytes(&mut self.bytes, key);
-            self.bytes.extend_from_slice(&(GgufValType::Float32 as u32).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(GgufValType::Float32 as u32).to_le_bytes());
             self.bytes.extend_from_slice(&value.to_le_bytes());
             self.entries += 1;
         }
@@ -1456,7 +1467,9 @@ mod tests {
         assert_eq!(cfg.attention_scale, 0.75);
         assert_eq!(cfg.logit_scale, 0.5);
 
-        let cfg = MetaBuilder::new("granite").build(Vec::new()).extract_config();
+        let cfg = MetaBuilder::new("granite")
+            .build(Vec::new())
+            .extract_config();
         assert_eq!(cfg.embedding_scale, 1.0);
         assert_eq!(cfg.residual_scale, 1.0);
         assert_eq!(cfg.attention_scale, 0.0);
@@ -1472,7 +1485,10 @@ mod tests {
             ("mixtral", ModelArch::Mixtral),
         ] {
             assert_eq!(
-                MetaBuilder::new(arch).build(Vec::new()).extract_config().arch,
+                MetaBuilder::new(arch)
+                    .build(Vec::new())
+                    .extract_config()
+                    .arch,
                 expected,
             );
         }
@@ -1485,9 +1501,21 @@ mod tests {
             ("blk.0.attn_qkv.weight".into(), vec![1, 3], vec![1.0; 3]),
             ("blk.0.attn_q_norm.weight".into(), vec![1], vec![1.0]),
             ("blk.0.ffn_gate_inp.weight".into(), vec![1, 2], vec![0.0; 2]),
-            ("blk.0.ffn_gate_exps.weight".into(), vec![1, 1, 2], vec![1.0; 2]),
-            ("blk.0.ffn_up_exps.weight".into(), vec![1, 1, 2], vec![1.0; 2]),
-            ("blk.0.ffn_down_exps.weight".into(), vec![1, 1, 2], vec![1.0; 2]),
+            (
+                "blk.0.ffn_gate_exps.weight".into(),
+                vec![1, 1, 2],
+                vec![1.0; 2],
+            ),
+            (
+                "blk.0.ffn_up_exps.weight".into(),
+                vec![1, 1, 2],
+                vec![1.0; 2],
+            ),
+            (
+                "blk.0.ffn_down_exps.weight".into(),
+                vec![1, 1, 2],
+                vec![1.0; 2],
+            ),
         ];
         let cfg = MetaBuilder::new("custom-qwen-moe")
             .build(tensors)
@@ -1516,7 +1544,6 @@ mod tests {
         assert_eq!(cfg.ffn_activation, FfnActivation::Gelu);
         assert!(cfg.tie_embeddings);
     }
-
 
     #[test]
     fn malformed_lengths_return_errors() {

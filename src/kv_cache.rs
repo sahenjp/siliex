@@ -1,12 +1,12 @@
 use crate::photon::{PhotonConfig, PhotonHierarchicalState, PhotonKvCompactor};
-use std::ops::Range;
 use crate::quant::{f16_to_f32_scalar, f32_to_f16_scalar};
 use crate::thread_pool::ThreadPool;
 use crate::types::KvDtype;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 static NEXT_CACHE_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -81,7 +81,11 @@ impl KvCache {
         compact: Option<PhotonConfig>,
     ) -> Self {
         let sink_tokens = 4usize.min(max_seq / 4);
-        let total_slots = if compact.is_some() { 0 } else { n_layer * n_head_kv * max_seq };
+        let total_slots = if compact.is_some() {
+            0
+        } else {
+            n_layer * n_head_kv * max_seq
+        };
         let total_elems = total_slots * head_dim;
         let mut k_f32 = Vec::new();
         let mut v_f32 = Vec::new();
@@ -198,11 +202,15 @@ impl KvCache {
     }
 
     pub fn active_kv_entries(&self) -> usize {
-        self.compact.as_ref().map_or(self.len(), |compact| compact.ends.len())
+        self.compact
+            .as_ref()
+            .map_or(self.len(), |compact| compact.ends.len())
     }
 
     pub(crate) fn tokens_until_compaction(&self, pos: usize) -> usize {
-        self.compact.as_ref().map_or(usize::MAX, |compact| compact.until_compaction(pos))
+        self.compact
+            .as_ref()
+            .map_or(usize::MAX, |compact| compact.until_compaction(pos))
     }
 
     pub(crate) fn prepare_compact_write(&mut self, pos: usize) -> bool {
@@ -389,8 +397,14 @@ impl KvCache {
         let off = slot * self.head_dim + d;
         match self.dtype {
             KvDtype::F32 => (self.k_f32[off], self.v_f32[off]),
-            KvDtype::F16 => (f16_to_f32_scalar(self.k_f16[off]), f16_to_f32_scalar(self.v_f16[off])),
-            KvDtype::Q8_0 => (self.k_q8[off] as f32 * self.k_scale[slot], self.v_q8[off] as f32 * self.v_scale[slot]),
+            KvDtype::F16 => (
+                f16_to_f32_scalar(self.k_f16[off]),
+                f16_to_f32_scalar(self.v_f16[off]),
+            ),
+            KvDtype::Q8_0 => (
+                self.k_q8[off] as f32 * self.k_scale[slot],
+                self.v_q8[off] as f32 * self.v_scale[slot],
+            ),
         }
     }
 
@@ -449,7 +463,13 @@ impl KvCache {
 
         let mut victim = self.sink_tokens;
         let mut min_imp = self.importance[victim].load(Ordering::Relaxed);
-        for (p, importance) in self.importance.iter().enumerate().take(evict_end).skip(self.sink_tokens + 1) {
+        for (p, importance) in self
+            .importance
+            .iter()
+            .enumerate()
+            .take(evict_end)
+            .skip(self.sink_tokens + 1)
+        {
             let imp = importance.load(Ordering::Relaxed);
             if imp < min_imp {
                 min_imp = imp;
@@ -823,11 +843,18 @@ impl KvCache {
             compact.entry(start_pos)..(compact.entry(end - 1) + 1).min(compact.ends.len())
         });
         for entry in entries {
-            let (slot, p, mass) = self.compact.as_ref().map_or((base_slot + entry, entry, 1), |compact| {
-                let range = compact.range(entry);
-                let first = range.start.max(start_pos);
-                (entry * self.n_layer * self.n_head_kv + lane, first, range.end.min(end) - first)
-            });
+            let (slot, p, mass) =
+                self.compact
+                    .as_ref()
+                    .map_or((base_slot + entry, entry, 1), |compact| {
+                        let range = compact.range(entry);
+                        let first = range.start.max(start_pos);
+                        (
+                            entry * self.n_layer * self.n_head_kv + lane,
+                            first,
+                            range.end.min(end) - first,
+                        )
+                    });
             let off = slot * self.head_dim;
             let mut dot = 0.0f32;
             match self.dtype {
@@ -856,7 +883,11 @@ impl KvCache {
             };
             let score = score + bias.alibi_slope * (p as f32 - (seq_len - 1) as f32);
             // A centroid represents the summed softmax mass of its tokens.
-            let score = if mass > 1 { score + (mass as f32).ln() } else { score };
+            let score = if mass > 1 {
+                score + (mass as f32).ln()
+            } else {
+                score
+            };
             let new_m = score.max(m);
             let alpha = (m - new_m).exp();
             let w = (score - new_m).exp();
@@ -942,12 +973,7 @@ impl KvCache {
             }
 
             let finite = scores[..count].iter().all(|score| score.is_finite()) && peak.is_finite();
-            let stationary = finite
-                && scores[..count]
-                    .iter()
-                    .copied()
-                    .fold(peak, f32::max)
-                    <= peak;
+            let stationary = finite && scores[..count].iter().copied().fold(peak, f32::max) <= peak;
             if stationary {
                 // Once the running maximum cannot increase, every alpha is
                 // exactly one. Keep the same per-lane FMA order as the scalar
@@ -1053,12 +1079,8 @@ impl KvCache {
                     });
                     let alpha = _mm256_set1_ps(alpha);
                     for d in (0..hd).step_by(8) {
-                        let v = load_kv::<DTYPE>(
-                            &self.v_f32,
-                            &self.v_f16,
-                            &self.v_q8,
-                            slot * hd + d,
-                        );
+                        let v =
+                            load_kv::<DTYPE>(&self.v_f32, &self.v_f16, &self.v_q8, slot * hd + d);
                         let dst = out.add(d);
                         let prior = _mm256_mul_ps(_mm256_loadu_ps(dst), alpha);
                         _mm256_storeu_ps(dst, _mm256_fmadd_ps(w, v, prior));
@@ -1239,9 +1261,7 @@ mod tests {
                 cache.append(0, pos, &k, &v);
             }
             let q: Vec<f32> = (0..hd).map(|_| rng.f32()).collect();
-            let expected = scalar_attention_reference(
-                &cache, 0, 0, seq_len, start_pos, &q, scale,
-            );
+            let expected = scalar_attention_reference(&cache, 0, 0, seq_len, start_pos, &q, scale);
             let mut out = vec![f32::NAN; hd];
             cache.flash_attend_head(0, 0, seq_len, start_pos, &q, scale, &mut out);
             for (d, (&got, &expected)) in out.iter().zip(&expected).enumerate() {

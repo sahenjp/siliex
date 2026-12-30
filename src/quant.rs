@@ -165,10 +165,7 @@ unsafe fn quantize_act_q8_0_avx2(src: &[f32], dst: &mut [ActQ8_0]) {
         for half in 0..2 {
             let offset = half * 16;
             let q0 = quantize_k_lanes(_mm256_mul_ps(_mm256_loadu_ps(x.add(offset)), inv));
-            let q1 = quantize_k_lanes(_mm256_mul_ps(
-                _mm256_loadu_ps(x.add(offset + 8)),
-                inv,
-            ));
+            let q1 = quantize_k_lanes(_mm256_mul_ps(_mm256_loadu_ps(x.add(offset + 8)), inv));
             let lo = _mm_packs_epi32(
                 _mm256_castsi256_si128(q0),
                 _mm256_extracti128_si256::<1>(q0),
@@ -382,12 +379,7 @@ pub(crate) fn rms_norm_in_place(x: &mut [f32], weights: &[f32], eps: f32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn apply_rms_norm_avx2(
-    out: &mut [f32],
-    input: Option<&[f32]>,
-    weights: &[f32],
-    scale: f32,
-) {
+unsafe fn apply_rms_norm_avx2(out: &mut [f32], input: Option<&[f32]>, weights: &[f32], scale: f32) {
     let dst = out.as_mut_ptr();
     let src = input.map_or(dst.cast_const(), <[f32]>::as_ptr);
     // The callers supply equal-length slices. In place, each vector is read
@@ -445,7 +437,13 @@ pub(crate) fn rms_norm_q8_k(x: &[f32], weights: &[f32], eps: f32, dst: &mut [Blo
         unsafe { rms_norm_q8_k_avx2(x, weights, scale, dst) };
         return;
     }
-    for ((x, weights), dst) in x.as_chunks::<256>().0.iter().zip(weights.as_chunks::<256>().0).zip(dst) {
+    for ((x, weights), dst) in x
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(weights.as_chunks::<256>().0)
+        .zip(dst)
+    {
         let normalized: [f32; 256] = std::array::from_fn(|i| x[i] * scale * weights[i]);
         quantize_q8_k_block_scalar(&normalized, dst);
     }
@@ -456,7 +454,13 @@ pub(crate) fn rms_norm_q8_k(x: &[f32], weights: &[f32], eps: f32, dst: &mut [Blo
 unsafe fn rms_norm_q8_k_avx2(x: &[f32], weights: &[f32], scale: f32, dst: &mut [BlockQ8_K]) {
     let magnitude = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
     let scale = _mm256_set1_ps(scale);
-    for ((x, weights), dst) in x.as_chunks::<256>().0.iter().zip(weights.as_chunks::<256>().0).zip(dst) {
+    for ((x, weights), dst) in x
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(weights.as_chunks::<256>().0)
+        .zip(dst)
+    {
         let mut normalized = [0.0; 256];
         let mut max = _mm256_setzero_ps();
         for i in (0..256).step_by(8) {
@@ -665,7 +669,10 @@ fn qk_code<const Q2: bool>(block: &[u8], qs: &[u8], group: usize, i: usize) -> i
 }
 
 fn dequantize_qk<const Q2: bool>(src: &[u8], dst: &mut [f32], block_bytes: usize) {
-    for (block, values) in src.chunks_exact(block_bytes).zip(dst.as_chunks_mut::<256>().0) {
+    for (block, values) in src
+        .chunks_exact(block_bytes)
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
         let (d, dmin, qs) = qk_params::<Q2>(block);
         for (group, values) in values.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let (scale, min) = qk_scale_min::<Q2>(block, group);
@@ -680,7 +687,10 @@ fn dequantize_qk<const Q2: bool>(src: &[u8], dst: &mut [f32], block_bytes: usize
 pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     let n = dst.len();
     if !n.is_multiple_of(dtype.block_size()) {
-        return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
+        return Err(SiliexError(format!(
+            "invalid {} tensor row length",
+            dtype.name()
+        )));
     }
     match dtype {
         DType::F32 => {
@@ -738,17 +748,27 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::Q2_K | DType::Q3_K => {
             let block_bytes = dtype.type_bytes();
             if src.len() < dtype.row_bytes(n) {
-                return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
+                return Err(SiliexError(format!(
+                    "invalid {} tensor row length",
+                    dtype.name()
+                )));
             }
             match dtype {
                 DType::Q2_K => dequantize_qk::<true>(src, dst, block_bytes),
                 DType::Q3_K => dequantize_qk::<false>(src, dst, block_bytes),
                 _ => {
-                    for (block, values) in src.chunks_exact(block_bytes).zip(dst.as_chunks_mut::<32>().0) {
+                    for (block, values) in src
+                        .chunks_exact(block_bytes)
+                        .zip(dst.as_chunks_mut::<32>().0)
+                    {
                         let (d, m, zero, high, qs) = q32_params(dtype, block);
                         for (i, value) in values.iter_mut().enumerate() {
                             let scaled = d * (q32_code(qs, high, i) - zero) as f32;
-                            *value = if dtype == DType::Q5_0 { scaled } else { scaled + m };
+                            *value = if dtype == DType::Q5_0 {
+                                scaled
+                            } else {
+                                scaled + m
+                            };
                         }
                     }
                 }
@@ -843,7 +863,10 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         DType::Q8_1 | DType::Q8_K => {
             if src.len() < dtype.row_bytes(n) {
-                return Err(SiliexError(format!("invalid {} tensor row length", dtype.name())));
+                return Err(SiliexError(format!(
+                    "invalid {} tensor row length",
+                    dtype.name()
+                )));
             }
             for (block, values) in src
                 .chunks_exact(dtype.type_bytes())
@@ -1779,7 +1802,9 @@ unsafe fn vec_dot_q8_0_q8_0_2rows_avx2(
 
 #[inline]
 pub fn vec_dot_q8_0_q8_0_2rows(w0: &[u8], w1: &[u8], x: &[ActQ8_0], nb: usize) -> (f32, f32) {
-    assert!(x.len() >= nb && w0.len() / Q8_0_BLOCK_BYTES >= nb && w1.len() / Q8_0_BLOCK_BYTES >= nb);
+    assert!(
+        x.len() >= nb && w0.len() / Q8_0_BLOCK_BYTES >= nb && w1.len() / Q8_0_BLOCK_BYTES >= nb
+    );
     #[cfg(target_arch = "x86_64")]
     if has_avx512_vnni() {
         return unsafe { vnni::dot_q8_0_2rows(w0, w1, x, nb) };
@@ -2472,7 +2497,6 @@ unsafe fn unpack_q6<const PART: usize>(lo: __m256i, hi: __m256i) -> __m256i {
     )
 }
 
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
@@ -2541,7 +2565,12 @@ unsafe fn dequant_panel_q8(block: *const u8, out: *mut f32) {
     let scale = _mm256_set1_ps(d);
     let zero = _mm256_setzero_ps();
     dequant_k_group::<true>(_mm_loadu_si128(block.add(2).cast()), scale, zero, out);
-    dequant_k_group::<true>(_mm_loadu_si128(block.add(18).cast()), scale, zero, out.add(16));
+    dequant_k_group::<true>(
+        _mm_loadu_si128(block.add(18).cast()),
+        scale,
+        zero,
+        out.add(16),
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2623,7 +2652,13 @@ pub(crate) unsafe fn gemm_panel_avx2(
     let row_tiles = rows.div_ceil(6);
     for k in (0..cols).step_by(256) {
         let width = (cols - k).min(256);
-        for (group, dest) in out.as_chunks_mut::<6>().0.iter_mut().take(row_tiles).enumerate() {
+        for (group, dest) in out
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .take(row_tiles)
+            .enumerate()
+        {
             let first = group * 6;
             for (r, row) in decoded.iter_mut().enumerate() {
                 if first + r >= rows {
@@ -2638,7 +2673,9 @@ pub(crate) unsafe fn gemm_panel_avx2(
                     DType::Q5_K => dequant_panel_q5(block, row.as_mut_ptr()),
                     DType::Q6_K => dequant_panel_q6(block, row.as_mut_ptr()),
                     DType::Q8_0 => {
-                        for (i, values) in row[..width].as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                        for (i, values) in
+                            row[..width].as_chunks_mut::<32>().0.iter_mut().enumerate()
+                        {
                             dequant_panel_q8(block.add(i * Q8_0_BLOCK_BYTES), values.as_mut_ptr());
                         }
                     }
@@ -3372,13 +3409,18 @@ mod kernel_tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 32) as u32
         }
         fn f32(&mut self, lo: f32, hi: f32) -> f32 {
             lo + (hi - lo) * (self.next() as f32 / u32::MAX as f32)
         }
-        fn byte(&mut self) -> u8 { (self.next() & 0xff) as u8 }
+        fn byte(&mut self) -> u8 {
+            (self.next() & 0xff) as u8
+        }
     }
 
     fn put_f16(dst: &mut [u8], off: usize, v: f32) {
@@ -3425,8 +3467,8 @@ mod kernel_tests {
         put_f16(&mut q2, 80, 0.5);
         put_f16(&mut q2, 82, 0.25);
         let q2_expected = [
-            -0.25, -0.75, 0.75, 1.25, 1.75, 3.25, 2.75, 5.25,
-            2.75, 5.25, 1.75, 3.25, 0.75, 1.25, -0.25, -0.75,
+            -0.25, -0.75, 0.75, 1.25, 1.75, 3.25, 2.75, 5.25, 2.75, 5.25, 1.75, 3.25, 0.75, 1.25,
+            -0.25, -0.75,
         ];
 
         let mut q3 = [0; 110];
@@ -3437,8 +3479,10 @@ mod kernel_tests {
         q3[96..104].copy_from_slice(&[0x80, 0x91, 0xa2, 0xb3, 0xc4, 0xd5, 0xe6, 0xf7]);
         q3[104..108].fill(0x78);
         put_f16(&mut q3, 108, 0.25);
-        let q3_expected = [0, 124, 90, -29, 8, -10, -6, 21, 72, -25, -52, 54, -4, 9, 8, 0]
-            .map(|v| v as f32 * 0.25);
+        let q3_expected = [
+            0, 124, 90, -29, 8, -10, -6, 21, 72, -25, -52, 54, -4, 9, 8, 0,
+        ]
+        .map(|v| v as f32 * 0.25);
 
         for (dtype, block, expected) in [
             (DType::Q2_K, q2.as_slice(), q2_expected),
@@ -3455,12 +3499,23 @@ mod kernel_tests {
     #[test]
     fn dequantize_rejects_partial_quantized_blocks() {
         for dtype in [
-            DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1, DType::Q8_0,
-            DType::Q2_K, DType::Q3_K, DType::Q4_K, DType::Q5_K, DType::Q6_K,
+            DType::Q4_0,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_0,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
         ] {
             let bytes = vec![0; dtype.type_bytes()];
             let mut row = vec![17.0; dtype.block_size() + 1];
-            assert!(dequantize_row(dtype, &bytes, &mut row).is_err(), "{dtype:?}");
+            assert!(
+                dequantize_row(dtype, &bytes, &mut row).is_err(),
+                "{dtype:?}"
+            );
             assert!(row.iter().all(|&v| v == 17.0), "{dtype:?}");
         }
     }
@@ -3469,13 +3524,7 @@ mod kernel_tests {
     fn q8_0_avx2_quantization_matches_scalar_exactly() {
         let mut rng = Lcg(77123);
         let x: Vec<f32> = (0..1024)
-            .map(|i| {
-                if i < 32 {
-                    0.0
-                } else {
-                    rng.f32(-20.0, 20.0)
-                }
-            })
+            .map(|i| if i < 32 { 0.0 } else { rng.f32(-20.0, 20.0) })
             .collect();
         let got = quantize_act_q8_0(&x);
         for (b, got) in got.iter().enumerate() {
@@ -3511,8 +3560,16 @@ mod kernel_tests {
             }
         }
         let (g0, g1) = vec_dot_q8_0_q8_0_2rows(&rows[0], &rows[1], &xq, nb);
-        close(g0, vec_dot_q8_0_q8_0_scalar(&rows[0], &xq, nb), "row0 scalar");
-        close(g1, vec_dot_q8_0_q8_0_scalar(&rows[1], &xq, nb), "row1 scalar");
+        close(
+            g0,
+            vec_dot_q8_0_q8_0_scalar(&rows[0], &xq, nb),
+            "row0 scalar",
+        );
+        close(
+            g1,
+            vec_dot_q8_0_q8_0_scalar(&rows[1], &xq, nb),
+            "row1 scalar",
+        );
         if has_avx2_fma_f16c() {
             assert_eq!(g0, vec_dot_q8_0_q8_0(&rows[0], &xq, nb));
             assert_eq!(g1, vec_dot_q8_0_q8_0(&rows[1], &xq, nb));
@@ -3539,8 +3596,16 @@ mod kernel_tests {
             }
         }
         let (g0, g1) = vec_dot_q4_k_q8_k_2rows(&q4_rows[0], &q4_rows[1], &xq, nb);
-        close(g0, vec_dot_q4_k_q8_k_scalar(&q4_rows[0], &xq, nb), "q4 row0 scalar");
-        close(g1, vec_dot_q4_k_q8_k_scalar(&q4_rows[1], &xq, nb), "q4 row1 scalar");
+        close(
+            g0,
+            vec_dot_q4_k_q8_k_scalar(&q4_rows[0], &xq, nb),
+            "q4 row0 scalar",
+        );
+        close(
+            g1,
+            vec_dot_q4_k_q8_k_scalar(&q4_rows[1], &xq, nb),
+            "q4 row1 scalar",
+        );
 
         let mut q6_rows = vec![vec![0u8; nb * Q6_K_BLOCK_BYTES]; 4];
         for (r, row) in q6_rows.iter_mut().enumerate() {
@@ -3552,14 +3617,24 @@ mod kernel_tests {
             }
         }
         let (g0, g1) = vec_dot_q6_k_q8_k_2rows(&q6_rows[0], &q6_rows[1], &xq, nb);
-        close(g0, vec_dot_q6_k_q8_k_scalar(&q6_rows[0], &xq, nb), "q6 row0 scalar");
-        close(g1, vec_dot_q6_k_q8_k_scalar(&q6_rows[1], &xq, nb), "q6 row1 scalar");
+        close(
+            g0,
+            vec_dot_q6_k_q8_k_scalar(&q6_rows[0], &xq, nb),
+            "q6 row0 scalar",
+        );
+        close(
+            g1,
+            vec_dot_q6_k_q8_k_scalar(&q6_rows[1], &xq, nb),
+            "q6 row1 scalar",
+        );
     }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn vnni_q8_0_two_rows_matches_scalar_when_available() {
-        if !has_avx512_vnni() { return; }
+        if !has_avx512_vnni() {
+            return;
+        }
         let nb = 3;
         let x = [ActQ8_0 {
             d: 1.0,
@@ -3568,7 +3643,9 @@ mod kernel_tests {
         }; 3];
         let mut rows = vec![vec![i8::MIN as u8; nb * Q8_0_BLOCK_BYTES]; 2];
         for row in &mut rows {
-            for b in 0..nb { put_f16(row, b * Q8_0_BLOCK_BYTES, 1.0 + b as f32); }
+            for b in 0..nb {
+                put_f16(row, b * Q8_0_BLOCK_BYTES, 1.0 + b as f32);
+            }
         }
         let (g0, g1) = unsafe { vnni::dot_q8_0_2rows(&rows[0], &rows[1], &x, nb) };
         assert_eq!(g0, vec_dot_q8_0_q8_0_scalar(&rows[0], &x, nb));

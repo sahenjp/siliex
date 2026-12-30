@@ -4,10 +4,10 @@
 //! it provides the strict accounting, model-selection, process isolation, and
 //! response formatting needed by the server while LLM inference owns the GPU.
 
+use crate::photon::PhotonStats;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
-use crate::photon::PhotonStats;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -806,7 +806,9 @@ pub fn parse_gpu_orchestrator_cli(args: &[String]) -> GpuResult<GpuOrchestratorC
         index = index.saturating_add(1);
     }
     config.llm_reserved_mb = llm_reserved.unwrap_or_else(|| {
-        config.total_vram_mb.saturating_sub(config.image_reserved_mb)
+        config
+            .total_vram_mb
+            .saturating_sub(config.image_reserved_mb)
             .saturating_sub(config.safety_headroom_mb)
     });
     config.validate()?;
@@ -1281,21 +1283,26 @@ impl ImagePipelineOrchestrator {
             ));
         }
         if !request.model.is_empty() && request.model != "auto" {
-            let spec = specs.iter().find(|spec| spec.id == request.model).ok_or_else(|| {
-                GpuOrchestratorError::new(
-                    GpuErrorKind::UnknownModel,
-                    format!("unknown image model '{}'", request.model),
-                )
-            })?;
+            let spec = specs
+                .iter()
+                .find(|spec| spec.id == request.model)
+                .ok_or_else(|| {
+                    GpuOrchestratorError::new(
+                        GpuErrorKind::UnknownModel,
+                        format!("unknown image model '{}'", request.model),
+                    )
+                })?;
             let reason = format!("explicit model request '{}'", spec.id);
             return prepare_model_locked(&self.inner, state, spec, &reason, hold_job);
         }
 
-        let (spec, reason) = auto_select_model(&self.inner, state, &specs, normalized)
-            .ok_or_else(|| GpuOrchestratorError::new(
-                GpuErrorKind::VramExhausted,
-                "no registered image model fits the available image partition",
-            ))?;
+        let (spec, reason) =
+            auto_select_model(&self.inner, state, &specs, normalized).ok_or_else(|| {
+                GpuOrchestratorError::new(
+                    GpuErrorKind::VramExhausted,
+                    "no registered image model fits the available image partition",
+                )
+            })?;
         prepare_model_locked(&self.inner, state, spec, &reason, hold_job)
     }
 
@@ -1308,15 +1315,22 @@ impl ImagePipelineOrchestrator {
             let mut state = lock_state(&self.inner.state);
             let mut queue = lock_state(&self.inner.queue);
             if self.inner.shutdown.load(Ordering::SeqCst) {
-                return Err(GpuOrchestratorError::new(GpuErrorKind::Shutdown, "image pipeline is shut down"));
+                return Err(GpuOrchestratorError::new(
+                    GpuErrorKind::Shutdown,
+                    "image pipeline is shut down",
+                ));
             }
             if queue.len() >= self.inner.config.max_queued_image_jobs {
                 return Err(GpuOrchestratorError::new(
                     GpuErrorKind::QueueFull,
-                    format!("image job queue is full ({} jobs)", self.inner.config.max_queued_image_jobs),
+                    format!(
+                        "image job queue is full ({} jobs)",
+                        self.inner.config.max_queued_image_jobs
+                    ),
                 ));
             }
-            let prepared = self.select_and_prepare_model_locked(&mut state, request, &normalized, true)?;
+            let prepared =
+                self.select_and_prepare_model_locked(&mut state, request, &normalized, true)?;
             queue.push_back(ImageJob {
                 spec: prepared.spec.clone(),
                 request: normalized.clone(),
@@ -1610,8 +1624,13 @@ fn auto_select_model<'a>(
 
     let snapshot = inner.partitioner.snapshot();
     let available = if inner.config.policy == CoResidencyPolicy::DynamicSwap {
-        state.resident.values().filter(|resident| resident.active_jobs == 0)
-            .fold(snapshot.image_free_mb, |free, resident| free.saturating_add(resident.spec.estimated_vram_mb))
+        state
+            .resident
+            .values()
+            .filter(|resident| resident.active_jobs == 0)
+            .fold(snapshot.image_free_mb, |free, resident| {
+                free.saturating_add(resident.spec.estimated_vram_mb)
+            })
     } else {
         snapshot.image_free_mb
     };
@@ -1619,7 +1638,9 @@ fn auto_select_model<'a>(
         state.resident.contains_key(&spec.id) || spec.estimated_vram_mb <= available
     });
     let has_hint = |words: &[&str]| {
-        request.prompt.split(|ch: char| !ch.is_alphanumeric())
+        request
+            .prompt
+            .split(|ch: char| !ch.is_alphanumeric())
             .any(|word| words.iter().any(|hint| word.eq_ignore_ascii_case(hint)))
     };
     let active_slots = inner.llm_active_slots.load(Ordering::Relaxed);
@@ -1641,31 +1662,47 @@ fn auto_select_model<'a>(
         (false, "default quality preference")
     };
     let tagged = |spec: &ImageModelSpec, labels: &[&str]| {
-        spec.tags.iter().any(|tag| labels.iter().any(|label| tag.eq_ignore_ascii_case(label)))
+        spec.tags
+            .iter()
+            .any(|tag| labels.iter().any(|label| tag.eq_ignore_ascii_case(label)))
     };
     let spec = if prefer_speed {
-        fitting.min_by_key(|spec| (
-            !tagged(spec, &["fast", "quick", "preview", "turbo"]),
-            spec.id == "builtin-preview",
-            spec.estimated_vram_mb,
-            &spec.id,
-        ))
+        fitting.min_by_key(|spec| {
+            (
+                !tagged(spec, &["fast", "quick", "preview", "turbo"]),
+                spec.id == "builtin-preview",
+                spec.estimated_vram_mb,
+                &spec.id,
+            )
+        })
     } else {
-        fitting.max_by_key(|spec| (
-            spec.family.quality_rank(),
-            tagged(spec, &["hq", "quality", "1024", "large"]),
-            spec.id != "builtin-preview",
-            state.resident.contains_key(&spec.id),
-            Reverse(&spec.id),
-        ))
+        fitting.max_by_key(|spec| {
+            (
+                spec.family.quality_rank(),
+                tagged(spec, &["hq", "quality", "1024", "large"]),
+                spec.id != "builtin-preview",
+                state.resident.contains_key(&spec.id),
+                Reverse(&spec.id),
+            )
+        })
     }?;
-    let preference = if prefer_speed { "fast fit" } else { "highest-quality fit" };
+    let preference = if prefer_speed {
+        "fast fit"
+    } else {
+        "highest-quality fit"
+    };
     let resolution = if trigger == "large resolution" {
         format!(" ({}x{})", request.width, request.height)
     } else {
         String::new()
     };
-    Some((spec, format!("auto-selected '{}' as the {preference}: {trigger}{resolution}", spec.id)))
+    Some((
+        spec,
+        format!(
+            "auto-selected '{}' as the {preference}: {trigger}{resolution}",
+            spec.id
+        ),
+    ))
 }
 
 fn image_worker_loop(inner: Arc<OrchestratorInner>) {
@@ -1814,7 +1851,10 @@ fn run_external_runner(
     }
     let command = split_command_line(command_template)?;
     let Some((program, template_args)) = command.split_first() else {
-        return Err(GpuOrchestratorError::new(GpuErrorKind::RunnerFailed, "image runner command is empty"));
+        return Err(GpuOrchestratorError::new(
+            GpuErrorKind::RunnerFailed,
+            "image runner command is empty",
+        ));
     };
     let directory = ImageOutputDirectory::create()?;
     let output_path = directory.0.join("output.png");
@@ -1824,11 +1864,17 @@ fn run_external_runner(
     let steps = request.steps.to_string();
     let seed = request.seed.to_string();
     let fields = [
-        ("model", spec.path.as_str()), ("prompt", request.prompt.as_str()),
-        ("output", output.as_ref()), ("width", width.as_str()),
-        ("height", height.as_str()), ("steps", steps.as_str()), ("seed", seed.as_str()),
+        ("model", spec.path.as_str()),
+        ("prompt", request.prompt.as_str()),
+        ("output", output.as_ref()),
+        ("width", width.as_str()),
+        ("height", height.as_str()),
+        ("steps", steps.as_str()),
+        ("seed", seed.as_str()),
     ];
-    let args = template_args.iter().map(|token| expand_runner_argument(token, &fields));
+    let args = template_args
+        .iter()
+        .map(|token| expand_runner_argument(token, &fields));
     let status = Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1944,9 +1990,13 @@ struct ImageOutputDirectory(PathBuf);
 impl ImageOutputDirectory {
     fn create() -> GpuResult<Self> {
         let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos());
-        let path = std::env::temp_dir().join(format!("siliex-image-{}-{nanos}-{counter}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "siliex-image-{}-{nanos}-{counter}",
+            std::process::id()
+        ));
         let builder = fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
@@ -1956,7 +2006,10 @@ impl ImageOutputDirectory {
             builder
         };
         builder.create(&path).map_err(|error| {
-            GpuOrchestratorError::new(GpuErrorKind::RunnerFailed, format!("cannot create image workspace: {error}"))
+            GpuOrchestratorError::new(
+                GpuErrorKind::RunnerFailed,
+                format!("cannot create image workspace: {error}"),
+            )
         })?;
         Ok(Self(path))
     }
@@ -1983,9 +2036,13 @@ fn read_png_limited(path: &Path) -> GpuResult<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(path).and_then(|file| file.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut bytes))
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_OUTPUT_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|error| {
-            GpuOrchestratorError::new(GpuErrorKind::RunnerFailed, format!("failed to read image runner output: {error}"))
+            GpuOrchestratorError::new(
+                GpuErrorKind::RunnerFailed,
+                format!("failed to read image runner output: {error}"),
+            )
         })?;
     if bytes.len() as u64 > MAX_OUTPUT_BYTES {
         return Err(GpuOrchestratorError::new(
@@ -2659,7 +2716,9 @@ mod tests {
     fn auto_routing_uses_resolution_prompt_hints_and_batch_load() {
         let orchestrator = ImagePipelineOrchestrator::new(ImagePipelineConfig::default()).unwrap();
         for model in ["fast=builtin:512", "quality=builtin:1536"] {
-            orchestrator.register_model(parse_image_model_spec(model).unwrap()).unwrap();
+            orchestrator
+                .register_model(parse_image_model_spec(model).unwrap())
+                .unwrap();
         }
         orchestrator.switch_model("fast", "test").unwrap();
         let mut request = ImageGenRequest::new("mountain landscape");
@@ -2672,7 +2731,10 @@ mod tests {
         request.prompt = "Detailed mountains".to_string();
         let detailed = orchestrator.select_and_prepare_model(&request).unwrap();
         assert_eq!(detailed.spec.id, "quality");
-        assert!(detailed.report.reason.contains("prompt requests high quality"));
+        assert!(detailed
+            .report
+            .reason
+            .contains("prompt requests high quality"));
 
         orchestrator.set_llm_active_slots(3);
         let busy = orchestrator.select_and_prepare_model(&request).unwrap();
@@ -2685,7 +2747,10 @@ mod tests {
         request.size = "1024x1024".to_string();
         let draft = orchestrator.select_and_prepare_model(&request).unwrap();
         assert_eq!(draft.spec.id, "fast");
-        assert!(draft.report.reason.contains("prompt requests a fast preview"));
+        assert!(draft
+            .report
+            .reason
+            .contains("prompt requests a fast preview"));
         assert_eq!(draft.report.previous_model.as_deref(), Some("quality"));
         assert_eq!(
             draft.report.summary(),
@@ -2696,23 +2761,35 @@ mod tests {
     #[test]
     fn cli_builtin_models_switch_with_overlapping_reservations() {
         let orchestrator = ImagePipelineOrchestrator::new(ImagePipelineConfig::default()).unwrap();
-        orchestrator.register_model(parse_image_model_spec("fast=builtin:512").unwrap()).unwrap();
-        orchestrator.register_model(parse_image_model_spec("quality=builtin:1536").unwrap()).unwrap();
+        orchestrator
+            .register_model(parse_image_model_spec("fast=builtin:512").unwrap())
+            .unwrap();
+        orchestrator
+            .register_model(parse_image_model_spec("quality=builtin:1536").unwrap())
+            .unwrap();
         orchestrator.switch_model("quality", "test").unwrap();
         let preview = orchestrator.generate_image(&small_request("auto")).unwrap();
         assert_eq!(preview.switch_report.active_model, "fast");
         assert!(preview.switch_report.switched);
         assert!(preview.warning.is_none());
         assert_eq!(preview.vram.image_used_mb, 2048);
-        let quality = orchestrator.generate_image(&small_request("quality")).unwrap();
-        assert_eq!(quality.switch_report.previous_model.as_deref(), Some("fast"));
+        let quality = orchestrator
+            .generate_image(&small_request("quality"))
+            .unwrap();
+        assert_eq!(
+            quality.switch_report.previous_model.as_deref(),
+            Some("fast")
+        );
         assert!(quality.switch_report.switched);
         assert!(quality.switch_report.evicted_models.is_empty());
     }
 
     #[test]
     fn runner_placeholders_expand_only_in_the_template() {
-        let fields = [("prompt", "A picture of {output}"), ("output", "preview.png")];
+        let fields = [
+            ("prompt", "A picture of {output}"),
+            ("output", "preview.png"),
+        ];
         assert_eq!(
             expand_runner_argument("--prompt={prompt} ({output})", &fields),
             "--prompt=A picture of {output} (preview.png)",
@@ -2732,8 +2809,14 @@ mod tests {
         assert!(json.contains("\"data\":[{\"b64_json\":"));
         let parsed = parse_json(&json).unwrap();
         let summary = parsed.get("siliex_report").unwrap().get("summary").unwrap();
-        assert_eq!(summary.as_str(), Some(response.switch_report.summary().as_str()));
-        assert!(response.switch_report.summary().starts_with("Model: builtin-preview (activated;"));
+        assert_eq!(
+            summary.as_str(),
+            Some(response.switch_report.summary().as_str())
+        );
+        assert!(response
+            .switch_report
+            .summary()
+            .starts_with("Model: builtin-preview (activated;"));
         assert!(json.contains("\"model\":\"builtin-preview\""));
         assert!(json.contains("\"evicted\":[]"));
         assert!(json.contains("\"vram\""));
@@ -2815,13 +2898,18 @@ mod tests {
             let response = handle.join().unwrap().unwrap();
             assert!(response.b64_json.len() > 32);
         }
-        let status = orchestrator.gpu_status_json(1, 2, 0.5, PhotonStats {
-            kv_compression_ratio: 0.25,
-            dense_tokens: 48,
-            active_kv_entries: 24,
-            live_kv_compression_ratio: 2.0,
-            ..PhotonStats::default()
-        });
+        let status = orchestrator.gpu_status_json(
+            1,
+            2,
+            0.5,
+            PhotonStats {
+                kv_compression_ratio: 0.25,
+                dense_tokens: 48,
+                active_kv_entries: 24,
+                live_kv_compression_ratio: 2.0,
+                ..PhotonStats::default()
+            },
+        );
         assert!(status.contains("\"llm\":{\"active_slots\":1,\"queued\":2"));
         assert!(status.contains("\"image_jobs\""));
         assert!(status.contains("\"photon_dense_tokens\":48,\"photon_active_kv_entries\":24,\"photon_live_kv_compression_ratio\":2.0000"));

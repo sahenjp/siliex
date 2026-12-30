@@ -3,7 +3,7 @@ use crate::backend_hip::HipBackend;
 use crate::backend_opencl::OpenClBackend;
 use crate::quant::*;
 use crate::thread_pool::ThreadPool;
-use crate::types::{DType, Result, TensorView, SiliexError};
+use crate::types::{DType, Result, SiliexError, TensorView};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -283,20 +283,21 @@ impl CpuBackend {
             return;
         }
         let out_addr = out.as_mut_ptr() as usize;
-        self.pool.parallel_for(rows.div_ceil(REPACK_TILE_ROWS), |first, end| {
-            for tile in first..end {
-                let base = tile * REPACK_TILE_ROWS;
-                let count = (rows - base).min(REPACK_TILE_ROWS);
-                let mut vals = [0.0f32; REPACK_TILE_ROWS];
-                rp.vec_dot_tile(tile, xq, &mut vals);
-                for (lane, &value) in vals.iter().enumerate().take(count) {
-                    let r = base + lane;
-                    unsafe {
-                        *(out_addr as *mut f32).add(r) = value + bias.map_or(0.0, |b| b[r]);
+        self.pool
+            .parallel_for(rows.div_ceil(REPACK_TILE_ROWS), |first, end| {
+                for tile in first..end {
+                    let base = tile * REPACK_TILE_ROWS;
+                    let count = (rows - base).min(REPACK_TILE_ROWS);
+                    let mut vals = [0.0f32; REPACK_TILE_ROWS];
+                    rp.vec_dot_tile(tile, xq, &mut vals);
+                    for (lane, &value) in vals.iter().enumerate().take(count) {
+                        let r = base + lane;
+                        unsafe {
+                            *(out_addr as *mut f32).add(r) = value + bias.map_or(0.0, |b| b[r]);
+                        }
                     }
                 }
-            }
-        });
+            });
     }
 
     /// Parallel quantized GEMV: out[0..rows] = W[rows x cols] * x[0..cols].
@@ -356,9 +357,14 @@ impl CpuBackend {
             }
             DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::IQ4_NL | DType::MXFP4 => {
                 let nb = cols / 32;
-                self.xq8_0.resize(self.xq8_0.len().max(nb), ActQ8_0 {
-                    d: 0.0, bsum: 0, qs: [0; 32],
-                });
+                self.xq8_0.resize(
+                    self.xq8_0.len().max(nb),
+                    ActQ8_0 {
+                        d: 0.0,
+                        bsum: 0,
+                        qs: [0; 32],
+                    },
+                );
                 let xq = &mut self.xq8_0[..nb];
                 quantize_act_q8_0_into(&x[..cols], xq);
                 self.pool.parallel_rows(rows, out, |r0, _, out_chunk| {
@@ -481,7 +487,8 @@ impl CpuBackend {
                 let start = profile.then(std::time::Instant::now);
                 for k in r0.div_ceil(256)..r1 / 256 {
                     let i = k * 256 - r0;
-                    let (Some(g), Some(u)) = (g[i..].first_chunk_mut(), u[i..].first_chunk()) else {
+                    let (Some(g), Some(u)) = (g[i..].first_chunk_mut(), u[i..].first_chunk())
+                    else {
                         continue;
                     };
                     let dst = unsafe { &mut *(q_addr as *mut BlockQ8_K).add(k) };
@@ -629,7 +636,8 @@ impl CpuBackend {
                         && match spec.w.dtype() {
                             DType::Q8_0 => cols.is_multiple_of(32),
                             DType::Q4_K | DType::Q5_K | DType::Q6_K => {
-                                cols.is_multiple_of(256) && (batch >= 32 || spec.w.dtype() != DType::Q5_K)
+                                cols.is_multiple_of(256)
+                                    && (batch >= 32 || spec.w.dtype() != DType::Q5_K)
                             }
                             _ => false,
                         }
@@ -663,8 +671,12 @@ impl CpuBackend {
         let mut total_tiles = 0;
         let mut projections = Vec::with_capacity(specs.len());
         for spec in specs {
-            let (rows, _, _) =
-                Self::check_shape(spec.out.len() / batch, xmat.len() / batch, spec.w, spec.bias)?;
+            let (rows, _, _) = Self::check_shape(
+                spec.out.len() / batch,
+                xmat.len() / batch,
+                spec.w,
+                spec.bias,
+            )?;
             projections.push(Projection {
                 w: spec.w,
                 out_addr: spec.out.as_mut_ptr() as usize,
@@ -677,14 +689,12 @@ impl CpuBackend {
 
         let use_int8 = batch >= 32;
         let uniform_dtype = projections.first().map(|spec| spec.w.dtype());
-        let uniform = uniform_dtype.is_some_and(|dtype| {
-            projections.iter().all(|spec| spec.w.dtype() == dtype)
-        });
+        let uniform = uniform_dtype
+            .is_some_and(|dtype| projections.iter().all(|spec| spec.w.dtype() == dtype));
         let needs_int8 = use_int8
             && uniform
-            && uniform_dtype.is_some_and(|dtype| {
-                matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K)
-            });
+            && uniform_dtype
+                .is_some_and(|dtype| matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K));
         let needs_q8_int8 = use_int8 && uniform && uniform_dtype == Some(DType::Q8_0);
         let needs_float_panel = !use_int8 || !uniform;
         if needs_int8 {
@@ -732,7 +742,11 @@ impl CpuBackend {
             let tiles = batch.div_ceil(8);
             self.batch_xq8_0.resize(
                 tiles * 8 * nb,
-                ActQ8_0 { d: 0.0, bsum: 0, qs: [0; 32] },
+                ActQ8_0 {
+                    d: 0.0,
+                    bsum: 0,
+                    qs: [0; 32],
+                },
             );
             let quant_addr = self.batch_xq8_0.as_mut_ptr() as usize;
             self.pool.parallel_for(tiles, |first, end| {
@@ -896,8 +910,13 @@ impl CpuBackend {
         let out_addr = out.as_mut_ptr() as usize;
         let pool = &self.pool;
         match dtype {
-            DType::Q8_0 | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1
-            | DType::IQ4_NL | DType::MXFP4 => {
+            DType::Q8_0
+            | DType::Q4_0
+            | DType::Q4_1
+            | DType::Q5_0
+            | DType::Q5_1
+            | DType::IQ4_NL
+            | DType::MXFP4 => {
                 let nb = cols / 32;
                 let batch_padded = batch.div_ceil(8) * 8;
                 let need = batch_padded * nb;
@@ -988,10 +1007,22 @@ impl CpuBackend {
                             let mut vals = [0.0f32; 8];
                             match dtype {
                                 DType::Q4_K if repacked.is_some() => {
-                                    gemm_repacked_row8(repacked.as_deref().unwrap(), r, xg, nb, &mut vals);
+                                    gemm_repacked_row8(
+                                        repacked.as_deref().unwrap(),
+                                        r,
+                                        xg,
+                                        nb,
+                                        &mut vals,
+                                    );
                                 }
                                 DType::Q6_K if repacked.is_some() => {
-                                    gemm_repacked_row8(repacked.as_deref().unwrap(), r, xg, nb, &mut vals);
+                                    gemm_repacked_row8(
+                                        repacked.as_deref().unwrap(),
+                                        r,
+                                        xg,
+                                        nb,
+                                        &mut vals,
+                                    );
                                 }
                                 DType::Q4_K => gemm_q4_k_q8_k_batch::<8>(row, xg, nb, &mut vals),
                                 DType::Q5_K => gemm_q5_k_q8_k_batch::<8>(row, xg, nb, &mut vals),
@@ -1088,8 +1119,13 @@ impl CpuBackend {
                 self.repacked_ensure(w);
             }
             match w.dtype() {
-                DType::Q8_0 | DType::Q4_0 | DType::Q4_1 | DType::Q5_0 | DType::Q5_1
-                | DType::IQ4_NL | DType::MXFP4 => need_q32 = true,
+                DType::Q8_0
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::IQ4_NL
+                | DType::MXFP4 => need_q32 = true,
                 dtype if uses_q8_k(dtype) => need_qk = true,
                 DType::F32
                 | DType::F16
@@ -1204,7 +1240,14 @@ impl CpuBackend {
                             local1 - local0,
                         )
                     };
-                    matmul_k_rows(spec.w, local0, xqk, out, spec.bias, spec.repacked.as_deref());
+                    matmul_k_rows(
+                        spec.w,
+                        local0,
+                        xqk,
+                        out,
+                        spec.bias,
+                        spec.repacked.as_deref(),
+                    );
                     gr += out.len();
                     continue;
                 }
@@ -1230,7 +1273,11 @@ impl CpuBackend {
                         let v = match dtype {
                             DType::Q8_0 => vec_dot_q8_0_q8_0(row, xq32, nb32),
                             DType::Q4_0 => vec_dot_q4_0_q8_0(row, xq32, nb32),
-                            DType::Q4_1 | DType::Q5_0 | DType::Q5_1 | DType::IQ4_NL | DType::MXFP4 => vec_dot_q32_extra(dtype, row, xq32),
+                            DType::Q4_1
+                            | DType::Q5_0
+                            | DType::Q5_1
+                            | DType::IQ4_NL
+                            | DType::MXFP4 => vec_dot_q32_extra(dtype, row, xq32),
                             _ => vec_dot_float_input(dtype, row, &x[..cols]),
                         };
                         unsafe {
@@ -1306,9 +1353,21 @@ fn gemm_k_rows_batch_avx2(
 fn uses_q8_k(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::Q2_K | DType::Q3_K | DType::Q4_K | DType::Q5_K | DType::Q6_K
-            | DType::IQ2_XXS | DType::IQ2_XS | DType::IQ3_XXS | DType::IQ1_S | DType::IQ3_S
-            | DType::IQ2_S | DType::IQ4_XS | DType::IQ1_M | DType::TQ1_0 | DType::TQ2_0
+        DType::Q2_K
+            | DType::Q3_K
+            | DType::Q4_K
+            | DType::Q5_K
+            | DType::Q6_K
+            | DType::IQ2_XXS
+            | DType::IQ2_XS
+            | DType::IQ3_XXS
+            | DType::IQ1_S
+            | DType::IQ3_S
+            | DType::IQ2_S
+            | DType::IQ4_XS
+            | DType::IQ1_M
+            | DType::TQ1_0
+            | DType::TQ2_0
     )
 }
 
@@ -1415,7 +1474,8 @@ impl ComputeBackend {
         } else {
             None
         };
-        let opencl = if cuda.is_none() && hip.is_none()
+        let opencl = if cuda.is_none()
+            && hip.is_none()
             && matches!(
                 kind,
                 BackendKind::Auto | BackendKind::Cuda | BackendKind::Hip | BackendKind::OpenCl
@@ -1474,7 +1534,10 @@ impl ComputeBackend {
     pub(crate) fn available_vram(&self) -> usize {
         self.cuda.as_ref().map_or(0, CudaBackend::available_vram)
             + self.hip.as_ref().map_or(0, HipBackend::available_vram)
-            + self.opencl.as_ref().map_or(0, OpenClBackend::available_vram)
+            + self
+                .opencl
+                .as_ref()
+                .map_or(0, OpenClBackend::available_vram)
     }
 
     pub(crate) fn cpu_only(&self) -> bool {
@@ -1505,8 +1568,11 @@ impl ComputeBackend {
         if let Some(h) = &self.hip {
             return format!(
                 "HIP ({}, {}, Wave{}, {} MiB VRAM) + CPU ({} threads)",
-                h.device_name(), h.arch_name(), h.wave_size(),
-                h.total_mem_bytes() / (1024 * 1024), self.cpu.pool.num_threads()
+                h.device_name(),
+                h.arch_name(),
+                h.wave_size(),
+                h.total_mem_bytes() / (1024 * 1024),
+                self.cpu.pool.num_threads()
             );
         }
         if let Some(o) = &self.opencl {
@@ -1595,7 +1661,11 @@ impl ComputeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::{dequantize_row, f32_to_f16_scalar, quantize_act_q8_0, quantize_act_q8_k, vec_dot_f32_scalar, vec_dot_q8_0_q8_0, vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k};
+    use crate::quant::{
+        dequantize_row, f32_to_f16_scalar, quantize_act_q8_0, quantize_act_q8_k,
+        vec_dot_f32_scalar, vec_dot_q4_k_q8_k, vec_dot_q5_k_q8_k, vec_dot_q6_k_q8_k,
+        vec_dot_q8_0_q8_0,
+    };
     use crate::types::TensorMeta;
     use std::sync::Arc;
 
@@ -1605,8 +1675,12 @@ mod tests {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
             (self.0 >> 32) as u32
         }
-        fn f32(&mut self) -> f32 { (self.next() as f32 / u32::MAX as f32) * 2.0 - 1.0 }
-        fn byte(&mut self) -> u8 { (self.next() & 0xff) as u8 }
+        fn f32(&mut self) -> f32 {
+            (self.next() as f32 / u32::MAX as f32) * 2.0 - 1.0
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() & 0xff) as u8
+        }
     }
     fn put_f16(dst: &mut [u8], off: usize, v: f32) {
         dst[off..off + 2].copy_from_slice(&f32_to_f16_scalar(v).to_le_bytes());
@@ -1641,7 +1715,12 @@ mod tests {
         }
         let len = data.len();
         TensorView::new(
-            TensorMeta { name: format!("mixed-{seed}"), dims: vec![cols as u64, rows as u64], dtype, offset: 0 },
+            TensorMeta {
+                name: format!("mixed-{seed}"),
+                dims: vec![cols as u64, rows as u64],
+                dtype,
+                offset: 0,
+            },
             Arc::new(data),
             0,
             len,
@@ -1667,8 +1746,14 @@ mod tests {
                 }
             })
             .collect();
-        let tensors = [DType::Q2_K, DType::Q3_K, DType::Q4_1, DType::Q5_0, DType::Q5_1]
-            .map(|dtype| tensor(dtype, rows, cols, 10 + dtype as u64));
+        let tensors = [
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+        ]
+        .map(|dtype| tensor(dtype, rows, cols, 10 + dtype as u64));
         let mut cpu = CpuBackend::new(2);
         for w in &tensors {
             let mut batched = vec![f32::NAN; batch * rows];
@@ -1725,25 +1810,36 @@ mod tests {
         let rows = 24;
         let cols = 512;
         let dtypes = [DType::Q4_K, DType::Q6_K, DType::Q5_K, DType::Q8_0];
-        let tensors: Vec<_> = dtypes.iter().enumerate().map(|(i, &d)| tensor(d, rows, cols, 100 + i as u64)).collect();
+        let tensors: Vec<_> = dtypes
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| tensor(d, rows, cols, 100 + i as u64))
+            .collect();
         let mut rng = Lcg(777);
         let x: Vec<f32> = (0..batch * cols).map(|_| rng.f32()).collect();
-        let mut fast: Vec<Vec<f32>> = dtypes.iter().map(|_| vec![f32::NAN; batch * rows]).collect();
+        let mut fast: Vec<Vec<f32>> = dtypes
+            .iter()
+            .map(|_| vec![f32::NAN; batch * rows])
+            .collect();
         let mut reference: Vec<Vec<f32>> = dtypes.iter().map(|_| vec![0.0; batch * rows]).collect();
         let mut cpu = CpuBackend::new(2);
         {
-            let mut specs: Vec<MatmulOut<'_>> = tensors.iter().zip(fast.iter_mut())
+            let mut specs: Vec<MatmulOut<'_>> = tensors
+                .iter()
+                .zip(fast.iter_mut())
                 .map(|(w, out)| MatmulOut { w, out, bias: None })
                 .collect();
             cpu.matmul_batch_multi(&x, batch, &mut specs).unwrap();
         }
         for (i, w) in tensors.iter().enumerate() {
-            cpu.matmul_batch_legacy(&mut reference[i], w, &x, batch, None).unwrap();
+            cpu.matmul_batch_legacy(&mut reference[i], w, &x, batch, None)
+                .unwrap();
         }
         for (i, &dtype) in dtypes.iter().enumerate() {
             let mut wf = vec![0.0; cols];
             for r in 0..rows {
-                let row = &tensors[i].data()[r * dtype.row_bytes(cols)..(r + 1) * dtype.row_bytes(cols)];
+                let row =
+                    &tensors[i].data()[r * dtype.row_bytes(cols)..(r + 1) * dtype.row_bytes(cols)];
                 dequantize_row(dtype, row, &mut wf).unwrap();
                 for t in 0..2 {
                     let expected = vec_dot_f32_scalar(&wf, &x[t * cols..(t + 1) * cols]);
@@ -1759,10 +1855,15 @@ mod tests {
             let mut single = vec![f32::NAN; batch * rows];
             let mut legacy = vec![0.0; batch * rows];
             {
-                let mut specs = [MatmulOut { w: &tensors[i], out: &mut single, bias: None }];
+                let mut specs = [MatmulOut {
+                    w: &tensors[i],
+                    out: &mut single,
+                    bias: None,
+                }];
                 cpu.matmul_batch_multi(&x, batch, &mut specs).unwrap();
             }
-            cpu.matmul_batch_legacy(&mut legacy, &tensors[i], &x, batch, None).unwrap();
+            cpu.matmul_batch_legacy(&mut legacy, &tensors[i], &x, batch, None)
+                .unwrap();
             for t in 0..2 {
                 for r in 0..rows {
                     let got = single[t * rows + r];
@@ -1788,7 +1889,11 @@ mod tests {
                 DType::Q5_K => vec_dot_q5_k_q8_k(row, &xk, cols / 256),
                 _ => vec_dot_q6_k_q8_k(row, &xk, cols / 256),
             };
-            assert!((got - reference[i][0]).abs() < 2e-3, "{} row kernel", dtype.name());
+            assert!(
+                (got - reference[i][0]).abs() < 2e-3,
+                "{} row kernel",
+                dtype.name()
+            );
         }
     }
 

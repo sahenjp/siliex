@@ -405,15 +405,27 @@ impl JsonGrammar {
             State::Done => Self::is_ws(b),
             State::ExpectValue => {
                 Self::is_ws(b)
-                    || matches!(b, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-                    || (b == b']' && self.allow_array_end && self.stack.last() == Some(&Container::Array))
+                    || matches!(
+                        b,
+                        b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
+                    )
+                    || (b == b']'
+                        && self.allow_array_end
+                        && self.stack.last() == Some(&Container::Array))
             }
             State::InString => b >= 0x20,
-            State::InStringEscape => matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'),
+            State::InStringEscape => matches!(
+                b,
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
+            ),
             State::InUnicodeHex => Self::is_hex(b),
             State::InNumberSign => b.is_ascii_digit(),
             State::InNumberZero | State::InNumberInt => {
-                b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E' || self.allows_after_finished_value(b)
+                b.is_ascii_digit()
+                    || b == b'.'
+                    || b == b'e'
+                    || b == b'E'
+                    || self.allows_after_finished_value(b)
             }
             State::InNumberFracStart => b.is_ascii_digit(),
             State::InNumberFrac => {
@@ -602,9 +614,17 @@ mod tests {
     #[test]
     fn fast_masking_matches_reference_masking() {
         let pieces: Vec<Vec<u8>> = vec![
-            b"{".to_vec(), b"}".to_vec(), b"key".to_vec(), b"\"".to_vec(),
-            b"\\u1234".to_vec(), b"12".to_vec(), b",".to_vec(), b" ".to_vec(),
-            b"x".to_vec(), Vec::new(), b"true".to_vec(),
+            b"{".to_vec(),
+            b"}".to_vec(),
+            b"key".to_vec(),
+            b"\"".to_vec(),
+            b"\\u1234".to_vec(),
+            b"12".to_vec(),
+            b",".to_vec(),
+            b" ".to_vec(),
+            b"x".to_vec(),
+            Vec::new(),
+            b"true".to_vec(),
         ];
         for prefix in [&b""[..], br#"{"a":"#, b"[1,", b"12", b"true"] {
             let grammar = grammar_at(prefix);

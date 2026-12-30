@@ -1,4 +1,3 @@
-use crate::photon::{self, PhotonConfig, PhotonHierarchicalState, PhotonStats, PhotonWeights};
 use crate::backend::{BackendKind, ComputeBackend, MatmulOut};
 use crate::backend_cuda::CudaBackend;
 use crate::backend_opencl::{
@@ -7,11 +6,12 @@ use crate::backend_opencl::{
 use crate::gguf::GgufFile;
 use crate::kv_cache::{AttentionBias, KvCache, RecurrentState};
 use crate::moe::{ExpertKey, MoeExpertCache, MoeExpertWeights, MoeLayerWeights};
+use crate::photon::{self, PhotonConfig, PhotonHierarchicalState, PhotonStats, PhotonWeights};
 use crate::quant::*;
 use crate::sampler::Sampler;
 use crate::types::{
     DType, FfnActivation, KvDtype, ModelArch, ModelConfig, MoeRouting, NormKind, PosEmbKind,
-    Result, RopeScalingType, SampleParams, TensorMeta, TensorView, SiliexError,
+    Result, RopeScalingType, SampleParams, SiliexError, TensorMeta, TensorView,
 };
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -76,8 +76,14 @@ impl RopeTable {
                 let original = config.rope_scaling_original_context_length.max(1) as f32;
                 let beta_fast = 32.0f32;
                 let beta_slow = 1.0f32;
-                let low = (self.half as f32 * (original / (2.0 * std::f32::consts::PI * beta_fast)).ln() / freq_base.ln()).floor();
-                let high = (self.half as f32 * (original / (2.0 * std::f32::consts::PI * beta_slow)).ln() / freq_base.ln()).ceil();
+                let low = (self.half as f32
+                    * (original / (2.0 * std::f32::consts::PI * beta_fast)).ln()
+                    / freq_base.ln())
+                .floor();
+                let high = (self.half as f32
+                    * (original / (2.0 * std::f32::consts::PI * beta_slow)).ln()
+                    / freq_base.ln())
+                .ceil();
                 let (low, high) = if config.specialized_cpu() {
                     let correction = |beta: f32| {
                         self.half as f32 * (original / (2.0 * std::f32::consts::PI * beta)).ln()
@@ -168,7 +174,8 @@ fn load_moe_layer(
     n_expert: usize,
     expert_ff: usize,
 ) -> Result<Option<MoeLayerWeights>> {
-    let Some(router) = gguf.tensor_view_optional(&(prefix.to_string() + "ffn_gate_inp.weight")) else {
+    let Some(router) = gguf.tensor_view_optional(&(prefix.to_string() + "ffn_gate_inp.weight"))
+    else {
         return Ok(None);
     };
     if n_expert == 0 || expert_ff == 0 {
@@ -373,10 +380,11 @@ impl LayerWeights {
             CudaBackend::supports_dtype
         };
         self.moe.is_none()
-            && (gpt2 || self.attn_norm_bias.is_empty()
-                && self.ffn_norm_bias.is_empty()
-                && self.bo.is_empty()
-                && self.ffn_down_bias.is_empty())
+            && (gpt2
+                || self.attn_norm_bias.is_empty()
+                    && self.ffn_norm_bias.is_empty()
+                    && self.bo.is_empty()
+                    && self.ffn_down_bias.is_empty())
             && (!opencl || gpt2 || self.ffn_gate.is_some())
             && self.matrices().all(|w| supports_dtype(w.dtype()))
     }
@@ -414,8 +422,14 @@ struct ResidentPlan {
 pub fn gpu_resident_arch_supported(arch: ModelArch) -> bool {
     matches!(
         arch,
-        ModelArch::Llama | ModelArch::Qwen2 | ModelArch::Qwen3 | ModelArch::Mistral | ModelArch::Phi3
-            | ModelArch::Plamo3 | ModelArch::Qwen35 | ModelArch::Gpt2
+        ModelArch::Llama
+            | ModelArch::Qwen2
+            | ModelArch::Qwen3
+            | ModelArch::Mistral
+            | ModelArch::Phi3
+            | ModelArch::Plamo3
+            | ModelArch::Qwen35
+            | ModelArch::Gpt2
     )
 }
 
@@ -476,11 +490,24 @@ impl CudaDeltaLayer {
         step: u64,
     ) -> bool {
         cuda.launch_delta(
-            mixed, self.gate != 0, beta_alpha, out, out_q8,
-            self.conv, self.conv_state, self.state, self.params,
-            self.norm, step, start, batch, cfg.ssm_state_size as u32,
-            cfg.ssm_time_step_rank as u32, cfg.ssm_group_count as u32,
-            cfg.ssm_conv_kernel as u32, cfg.norm_eps,
+            mixed,
+            self.gate != 0,
+            beta_alpha,
+            out,
+            out_q8,
+            self.conv,
+            self.conv_state,
+            self.state,
+            self.params,
+            self.norm,
+            step,
+            start,
+            batch,
+            cfg.ssm_state_size as u32,
+            cfg.ssm_time_step_rank as u32,
+            cfg.ssm_group_count as u32,
+            cfg.ssm_conv_kernel as u32,
+            cfg.norm_eps,
         )
     }
 }
@@ -503,7 +530,9 @@ impl LayerWeights {
     }
 
     fn has_fused_gate_up(&self) -> bool {
-        self.specialized.as_ref().is_some_and(|cpu| cpu.fused_gate_up)
+        self.specialized
+            .as_ref()
+            .is_some_and(|cpu| cpu.fused_gate_up)
     }
 }
 
@@ -524,24 +553,40 @@ impl GpuResidentLayer {
             let (ba, alpha) = w.cuda_beta_alpha()?;
             let rows = ba.rows() + alpha.map_or(0, TensorView::rows);
             // The K slot is free for the separate Z projection in a recurrent layer.
-            (projection(delta.in_proj, &w.in_proj), w.gate.as_ref().map(|g| projection(delta.gate, g)),
-                None, &w.out, Some((delta.beta_alpha, ba, rows)))
+            (
+                projection(delta.in_proj, &w.in_proj),
+                w.gate.as_ref().map(|g| projection(delta.gate, g)),
+                None,
+                &w.out,
+                Some((delta.beta_alpha, ba, rows)),
+            )
         } else if let Some(w) = &lw.wqkv {
             (projection(self.wqkv, w), None, None, &lw.wo, None)
         } else {
             let [wq, wk, wv] = lw.split_qkv()?;
-            (projection(self.wq, wq), Some(projection(self.wk, wk)),
-                Some(projection(self.wv, wv)), &lw.wo, None)
+            (
+                projection(self.wq, wq),
+                Some(projection(self.wk, wk)),
+                Some(projection(self.wv, wv)),
+                &lw.wo,
+                None,
+            )
         };
         let projections = [
-            Some(q), k, v, Some(projection(self.wo, mixer_out)),
-            Some((up_ptr, up, up_rows)), Some(projection(self.ffn_down, &lw.ffn_down)), ba,
+            Some(q),
+            k,
+            v,
+            Some(projection(self.wo, mixer_out)),
+            Some((up_ptr, up, up_rows)),
+            Some(projection(self.ffn_down, &lw.ffn_down)),
+            ba,
         ];
         projections
             .iter()
             .flatten()
             .all(|&(ptr, w, rows)| {
-                ptr != 0 && rows != 0
+                ptr != 0
+                    && rows != 0
                     && CudaBackend::supports_prefill_matrix(w.dtype(), w.cols(), use_mma)
             })
             .then_some(projections)
@@ -571,7 +616,11 @@ impl GpuPrefill {
     const ROLLING_MMA_ARENA_BYTES: usize = 49 * 1024 * 1024;
 
     fn decode_capacity(&self) -> usize {
-        if self.d_mma_pack_scratch.is_some() { 8 } else { self.capacity }
+        if self.d_mma_pack_scratch.is_some() {
+            8
+        } else {
+            self.capacity
+        }
     }
 
     fn try_init(
@@ -593,7 +642,11 @@ impl GpuPrefill {
         }
         let q_dim = config.n_head * config.head_dim;
         let kv_dim = config.n_head_kv * config.head_dim;
-        let max_cols = config.n_embd.max(q_dim).max(config.n_ff).max(config.ssm_inner_size);
+        let max_cols = config
+            .n_embd
+            .max(q_dim)
+            .max(config.n_ff)
+            .max(config.ssm_inner_size);
         let mixed_width = cuda_mixed_width(config, layers);
 
         let packed_bytes =
@@ -663,7 +716,14 @@ impl GpuPrefill {
                 return None;
             }
             let arena = cuda.alloc_dev(bytes)?;
-            Some((capacity, workspace_bytes, split_bytes, bytes, arena, packed_space))
+            Some((
+                capacity,
+                workspace_bytes,
+                split_bytes,
+                bytes,
+                arena,
+                packed_space,
+            ))
         };
         // Keep the packed cache when it fits. The rolling arena includes the
         // packing, activation and split-K workspaces under one memory cap.
@@ -681,15 +741,16 @@ impl GpuPrefill {
         };
         let (capacity, workspace_bytes, split_bytes, bytes, arena, packed_space) = arena_layout;
         let mut next = arena + packed_space as u64;
-        let [tokens, x, norm, attn, q, k, v, mixed, beta_alpha, ffn, q8, half] = workspace_bytes.map(|size| {
-            let ptr = next;
-            next += size as u64;
-            if size > 0 {
-                ptr
-            } else {
-                0
-            }
-        });
+        let [tokens, x, norm, attn, q, k, v, mixed, beta_alpha, ffn, q8, half] = workspace_bytes
+            .map(|size| {
+                let ptr = next;
+                next += size as u64;
+                if size > 0 {
+                    ptr
+                } else {
+                    0
+                }
+            });
         let split_k = if split_bytes > 0 { next } else { 0 };
         if use_mma {
             let mut candidates = Vec::new();
@@ -772,12 +833,24 @@ impl GpuPrefill {
 
 fn cuda_mixed_width(cfg: &ModelConfig, layers: &[LayerWeights]) -> usize {
     let q_dim = cfg.n_head * cfg.head_dim;
-    layers.iter().map(|layer| {
-        layer.cuda_delta().map(|w| w.in_proj.rows() + w.gate.as_ref().map_or(0, TensorView::rows)).or_else(|| {
-            layer.wqkv.as_ref().map(TensorView::rows)
-        }).or_else(|| layer.wq.as_ref().map(TensorView::rows).filter(|&rows| rows > q_dim))
-            .unwrap_or(0)
-    }).max().unwrap_or(0)
+    layers
+        .iter()
+        .map(|layer| {
+            layer
+                .cuda_delta()
+                .map(|w| w.in_proj.rows() + w.gate.as_ref().map_or(0, TensorView::rows))
+                .or_else(|| layer.wqkv.as_ref().map(TensorView::rows))
+                .or_else(|| {
+                    layer
+                        .wq
+                        .as_ref()
+                        .map(TensorView::rows)
+                        .filter(|&rows| rows > q_dim)
+                })
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 // Device workspace for speculative verification. One row per verified token
@@ -873,7 +946,11 @@ impl CudaDecodeBatch {
     }
 
     fn reserve(&mut self) -> Option<(usize, Arc<()>)> {
-        let (slot, lease) = self.leases.iter_mut().enumerate().find(|(_, lease)| lease.strong_count() == 0)?;
+        let (slot, lease) = self
+            .leases
+            .iter_mut()
+            .enumerate()
+            .find(|(_, lease)| lease.strong_count() == 0)?;
         let owner = Arc::new(());
         *lease = Arc::downgrade(&owner);
         Some((slot, owner))
@@ -1081,11 +1158,12 @@ impl Transformer {
         let specialized = config.specialized_cpu();
         let cuda_specialized = matches!(config.arch_str.as_str(), "plamo3" | "qwen35")
             && matches!(backend_kind, BackendKind::Auto | BackendKind::Cuda);
-        let backend_kind = if specialized && !cuda_specialized || options.gpu_layers == GpuLayers::Count(0) {
-            BackendKind::Cpu
-        } else {
-            backend_kind
-        };
+        let backend_kind =
+            if specialized && !cuda_specialized || options.gpu_layers == GpuLayers::Count(0) {
+                BackendKind::Cpu
+            } else {
+                backend_kind
+            };
         let load_vec = |name: &str, required: bool| -> Result<Vec<f32>> {
             let Some(meta) = gguf.tensor_meta(name) else {
                 return if required {
@@ -1129,67 +1207,68 @@ impl Transformer {
             let tensor = |suffix: &str| gguf.tensor_view(&format!("{p}{suffix}"));
             let optional = |suffix: &str| gguf.tensor_view_optional(&format!("{p}{suffix}"));
             let vector = |suffix: &str| load_vec(&format!("{p}{suffix}"), false);
-            let recurrent = if config.is_recurrent(l) {
-                let scan = if config.arch == ModelArch::Qwen35 {
-                    None
-                } else {
-                    Some(MambaWeights {
-                        x_proj: optional("ssm_x.weight"),
-                        dt_proj: optional("ssm_dt.weight"),
-                        skip: vector("ssm_d")?,
-                        dt_norm: if config.arch_str == "plamo2" {
-                            vector("ssm_dt_norm")?
-                        } else {
-                            vector("ssm_dt_norm.weight")?
-                        },
-                        b_norm: if config.arch_str == "plamo2" {
-                            vector("ssm_b_norm")?
-                        } else {
-                            vector("ssm_b_norm.weight")?
-                        },
-                        c_norm: if config.arch_str == "plamo2" {
-                            vector("ssm_c_norm")?
-                        } else {
-                            vector("ssm_c_norm.weight")?
-                        },
+            let recurrent =
+                if config.is_recurrent(l) {
+                    let scan = if config.arch == ModelArch::Qwen35 {
+                        None
+                    } else {
+                        Some(MambaWeights {
+                            x_proj: optional("ssm_x.weight"),
+                            dt_proj: optional("ssm_dt.weight"),
+                            skip: vector("ssm_d")?,
+                            dt_norm: if config.arch_str == "plamo2" {
+                                vector("ssm_dt_norm")?
+                            } else {
+                                vector("ssm_dt_norm.weight")?
+                            },
+                            b_norm: if config.arch_str == "plamo2" {
+                                vector("ssm_b_norm")?
+                            } else {
+                                vector("ssm_b_norm.weight")?
+                            },
+                            c_norm: if config.arch_str == "plamo2" {
+                                vector("ssm_c_norm")?
+                            } else {
+                                vector("ssm_c_norm.weight")?
+                            },
+                        })
+                    };
+                    let in_proj = if scan.is_some() {
+                        tensor("ssm_in.weight")?
+                    } else if let Some(w) = optional("attn_qkv_gate.weight") {
+                        w
+                    } else if config.arch_str == "qwen3next" {
+                        optional("attn_qkv.weight").map_or_else(|| tensor("ssm_in.weight"), Ok)?
+                    } else {
+                        tensor("attn_qkv.weight")?
+                    };
+                    let conv = vector("ssm_conv1d.weight")?;
+                    let mut conv_by_tap = Vec::new();
+                    if config.arch_str == "qwen35" && config.ssm_conv_kernel > 0 {
+                        let taps = config.ssm_conv_kernel;
+                        conv_by_tap.extend((0..taps).flat_map(|tap| {
+                            conv.chunks_exact(taps).map(move |channel| channel[tap])
+                        }));
+                    }
+                    Some(RecurrentWeights {
+                        in_proj,
+                        gate: optional("attn_gate.weight"),
+                        conv,
+                        conv_by_tap,
+                        conv_bias: vector("ssm_conv1d.bias")?,
+                        dt: vector("ssm_dt.bias")?,
+                        a: vector("ssm_a")?,
+                        norm: vector("ssm_norm.weight")?,
+                        out: tensor("ssm_out.weight")?,
+                        beta_alpha: optional("ssm_beta_alpha.weight")
+                            .or_else(|| optional("ssm_ba.weight")),
+                        beta: optional("ssm_beta.weight"),
+                        alpha: optional("ssm_alpha.weight"),
+                        scan,
                     })
-                };
-                let in_proj = if scan.is_some() {
-                    tensor("ssm_in.weight")?
-                } else if let Some(w) = optional("attn_qkv_gate.weight") {
-                    w
-                } else if config.arch_str == "qwen3next" {
-                    optional("attn_qkv.weight").map_or_else(|| tensor("ssm_in.weight"), Ok)?
                 } else {
-                    tensor("attn_qkv.weight")?
+                    None
                 };
-                let conv = vector("ssm_conv1d.weight")?;
-                let mut conv_by_tap = Vec::new();
-                if config.arch_str == "qwen35" && config.ssm_conv_kernel > 0 {
-                    let taps = config.ssm_conv_kernel;
-                    conv_by_tap.extend((0..taps).flat_map(|tap| {
-                        conv.chunks_exact(taps).map(move |channel| channel[tap])
-                    }));
-                }
-                Some(RecurrentWeights {
-                    in_proj,
-                    gate: optional("attn_gate.weight"),
-                    conv,
-                    conv_by_tap,
-                    conv_bias: vector("ssm_conv1d.bias")?,
-                    dt: vector("ssm_dt.bias")?,
-                    a: vector("ssm_a")?,
-                    norm: vector("ssm_norm.weight")?,
-                    out: tensor("ssm_out.weight")?,
-                    beta_alpha: optional("ssm_beta_alpha.weight")
-                        .or_else(|| optional("ssm_ba.weight")),
-                    beta: optional("ssm_beta.weight"),
-                    alpha: optional("ssm_alpha.weight"),
-                    scan,
-                })
-            } else {
-                None
-            };
             let mla = if config.kv_lora_rank != 0 && recurrent.is_none() {
                 let q_a = optional("attn_q_a.weight");
                 let q_b = if q_a.is_some() {
@@ -1272,7 +1351,11 @@ impl Transformer {
             };
             // Recurrent QKV is already owned by in_proj and has a different width
             // from the full-attention QKV projection.
-            let wqkv = if attention { optional("attn_qkv.weight") } else { None };
+            let wqkv = if attention {
+                optional("attn_qkv.weight")
+            } else {
+                None
+            };
             let (wq, wk, wv) = if attention && mla.is_none() && wqkv.is_none() {
                 (
                     Some(gguf.tensor_view(&(p.clone() + "attn_q.weight"))?),
@@ -1444,7 +1527,11 @@ impl Transformer {
             0
         };
         let max_ffn_up = if batch_specialized_cpu {
-            layers.iter().map(|layer| layer.ffn_up.rows()).max().unwrap_or(0)
+            layers
+                .iter()
+                .map(|layer| layer.ffn_up.rows())
+                .max()
+                .unwrap_or(0)
         } else {
             0
         };
@@ -1530,7 +1617,11 @@ impl Transformer {
     pub fn moe_hit_rate(&self) -> f64 {
         let stats = self.moe_cache.telemetry();
         let accesses = stats.hits.saturating_add(stats.misses);
-        if accesses == 0 { 0.0 } else { stats.hits as f64 / accesses as f64 }
+        if accesses == 0 {
+            0.0
+        } else {
+            stats.hits as f64 / accesses as f64
+        }
     }
 
     pub fn vram_used_bytes(&self) -> usize {
@@ -1543,11 +1634,17 @@ impl Transformer {
         kv: &mut KvCache,
         hidden: &[f32],
     ) -> Result<()> {
-        let Some((config, weights)) = photon else { return Ok(()) };
+        let Some((config, weights)) = photon else {
+            return Ok(());
+        };
         if kv.photon.is_none() {
             kv.photon = Some(
-                PhotonHierarchicalState::with_shared_weights(*config, hidden.len(), Arc::clone(weights))
-                    .map_err(SiliexError)?,
+                PhotonHierarchicalState::with_shared_weights(
+                    *config,
+                    hidden.len(),
+                    Arc::clone(weights),
+                )
+                .map_err(SiliexError)?,
             );
         }
         if let Some(state) = &mut kv.photon {
@@ -1560,7 +1657,8 @@ impl Transformer {
             stats.dense_tokens = kv.len();
             stats.active_kv_entries = kv.active_kv_entries();
             if stats.active_kv_entries > 0 {
-                stats.live_kv_compression_ratio = stats.dense_tokens as f32 / stats.active_kv_entries as f32;
+                stats.live_kv_compression_ratio =
+                    stats.dense_tokens as f32 / stats.active_kv_entries as f32;
             }
         }
         Ok(())
@@ -1574,9 +1672,9 @@ impl Transformer {
     }
     #[cfg(test)]
     pub(crate) fn has_gemma2_post_norms(&self) -> bool {
-        self.layers.iter().all(|lw| {
-            !lw.post_attention_norm.is_empty() && !lw.post_ffw_norm.is_empty()
-        })
+        self.layers
+            .iter()
+            .all(|lw| !lw.post_attention_norm.is_empty() && !lw.post_ffw_norm.is_empty())
     }
 
     pub fn backend_summary(&self) -> String {
@@ -1589,7 +1687,12 @@ impl Transformer {
             if let Some(gpu) = &self.gpu_res {
                 if let Some(prefill) = &gpu.prefill {
                     summary.push_str(if prefill.d_mma_pack_scratch.is_some() {
-                        if gpu.layers.iter().flat_map(|layer| layer.mma_weights).any(|ptr| ptr != 0) {
+                        if gpu
+                            .layers
+                            .iter()
+                            .flat_map(|layer| layer.mma_weights)
+                            .any(|ptr| ptr != 0)
+                        {
                             ", MMA prefill (hybrid pack)"
                         } else {
                             ", MMA prefill (rolling pack)"
@@ -1687,7 +1790,9 @@ impl Transformer {
     pub fn new_batch_kv_cache(&mut self, max_seq: usize, dtype: KvDtype) -> KvCache {
         let mut kv = self.new_kv_cache(max_seq, dtype);
         if dtype == KvDtype::F16 {
-            kv.cuda_slot = self.gpu_res.as_mut()
+            kv.cuda_slot = self
+                .gpu_res
+                .as_mut()
                 .and_then(|res| res.decode_batch.as_mut())
                 .and_then(CudaDecodeBatch::reserve);
         }
@@ -1720,8 +1825,9 @@ impl Transformer {
 
     pub fn forward(&mut self, token: u32, pos: usize, kv: &mut KvCache) -> Result<&[f32]> {
         let resident_position = pos.min(kv.max_seq().saturating_sub(1));
-        if self.config.specialized_cpu() && (!self.gpu_resident_usable(resident_position, kv)
-            || self.config.arch == ModelArch::Qwen35 && pos != resident_position)
+        if self.config.specialized_cpu()
+            && (!self.gpu_resident_usable(resident_position, kv)
+                || self.config.arch == ModelArch::Qwen35 && pos != resident_position)
         {
             self.forward_cpu_token(token, pos, kv, true)?;
             return Ok(&self.logits);
@@ -1845,7 +1951,10 @@ impl Transformer {
         if kv.cpu_only()
             || kv.max_seq() > capacity
             || self.resident_owner == Some(kv.id())
-            || self.gpu_res.as_ref().is_some_and(|res| res.slot_cache(kv).is_some())
+            || self
+                .gpu_res
+                .as_ref()
+                .is_some_and(|res| res.slot_cache(kv).is_some())
         {
             return Ok(());
         }
@@ -1989,12 +2098,16 @@ impl Transformer {
 
     pub fn forward_greedy(&mut self, token: u32, pos: usize, kv: &mut KvCache) -> Result<u32> {
         self.prepare_resident_cache(kv)?;
-        if self.gpu_resident_usable(pos, kv) && self.gpu_res.as_ref().is_some_and(|res| res.output_w != 0) {
+        if self.gpu_resident_usable(pos, kv)
+            && self.gpu_res.as_ref().is_some_and(|res| res.output_w != 0)
+        {
             if let Some(tok) = self.forward_gpu_resident_argmax(token, pos, kv)? {
                 return Ok(tok);
             }
         }
-        if self.opencl_resident_usable(pos, kv) && self.ocl_res.as_ref().is_some_and(|res| res.output_w != 0) {
+        if self.opencl_resident_usable(pos, kv)
+            && self.ocl_res.as_ref().is_some_and(|res| res.output_w != 0)
+        {
             if let Some(tok) = self.forward_opencl_resident_argmax(token, pos, kv)? {
                 return Ok(tok);
             }
@@ -2047,7 +2160,8 @@ impl Transformer {
         let end_pos = start + tokens.len();
         let mut offset = 0;
         if self.config.specialized_cpu()
-            && (end_pos == 0 || !self.gpu_resident_usable((end_pos - 1).min(kv.max_seq().saturating_sub(1)), kv))
+            && (end_pos == 0
+                || !self.gpu_resident_usable((end_pos - 1).min(kv.max_seq().saturating_sub(1)), kv))
         {
             if self.batch_specialized_cpu && self.batch_cache_matches(kv) {
                 while offset < tokens.len() {
@@ -2105,7 +2219,9 @@ impl Transformer {
                         ocl.finish_queue();
                         ocl.profile_prefill(false);
                     }
-                    return Err(SiliexError("OpenCL GPU-resident prefill launch failed".into()));
+                    return Err(SiliexError(
+                        "OpenCL GPU-resident prefill launch failed".into(),
+                    ));
                 }
                 offset = end;
             }
@@ -2122,7 +2238,9 @@ impl Transformer {
             };
             if copied {
                 for v in self.logits.iter_mut() {
-                    if !v.is_finite() { *v = -1e9; }
+                    if !v.is_finite() {
+                        *v = -1e9;
+                    }
                 }
                 return Ok(());
             }
@@ -2177,7 +2295,10 @@ impl Transformer {
             let pos = start + offset;
             let remain = tokens.len() - offset;
             let room = kv.max_seq().saturating_sub(pos).max(1);
-            let n = remain.min(64).min(room).min(kv.tokens_until_compaction(pos));
+            let n = remain
+                .min(64)
+                .min(room)
+                .min(kv.tokens_until_compaction(pos));
             if n > 1 && !self.layers.iter().any(|lw| lw.moe.is_some()) {
                 self.forward_batch(&tokens[offset..offset + n], pos, kv)?;
                 offset += n;
@@ -2218,28 +2339,46 @@ impl Transformer {
         if cfg.arch.is_gpt2() {
             let n = cfg.n_embd;
             let bias = |b: &[f32], len| b.is_empty() || b.len() == len;
-            return n > 0 && n.is_multiple_of(32) && cfg.n_ff.is_multiple_of(32)
-                && cfg.n_head == cfg.n_head_kv && cfg.n_head * cfg.head_dim == n
+            return n > 0
+                && n.is_multiple_of(32)
+                && cfg.n_ff.is_multiple_of(32)
+                && cfg.n_head == cfg.n_head_kv
+                && cfg.n_head * cfg.head_dim == n
                 && (1..=128).contains(&cfg.head_dim)
-                && self.output_bias.is_empty() && self.output_norm.len() == n
+                && self.output_bias.is_empty()
+                && self.output_norm.len() == n
                 && bias(&self.output_norm_bias, n)
                 && self.pos_embd.as_ref().is_some_and(|p| {
                     matches!(p.dtype(), DType::F32 | DType::F16 | DType::BF16)
-                        && p.cols() == n && p.rows() >= cfg.context_length
-                        && p.rows().checked_mul(n).is_some_and(|len| len <= u32::MAX as usize)
+                        && p.cols() == n
+                        && p.rows() >= cfg.context_length
+                        && p.rows()
+                            .checked_mul(n)
+                            .is_some_and(|len| len <= u32::MAX as usize)
                 })
                 && self.layers.iter().all(|l| {
-                    l.wqkv.as_ref().is_some_and(|w| w.cols() == n && w.rows() == 3 * n)
-                        && l.wo.cols() == n && l.wo.rows() == n
-                        && l.ffn_gate.is_none() && l.ffn_up.rows() == cfg.n_ff && l.ffn_up.cols() == n
-                        && l.ffn_down.cols() == cfg.n_ff && l.ffn_down.rows() == n
-                        && l.attn_norm.len() == n && l.ffn_norm.len() == n
-                        && bias(&l.attn_norm_bias, n) && bias(&l.ffn_norm_bias, n)
-                        && bias(&l.wqkv_bias, 3 * n) && bias(&l.bo, n)
-                        && bias(&l.ffn_up_bias, cfg.n_ff) && bias(&l.ffn_down_bias, n)
+                    l.wqkv
+                        .as_ref()
+                        .is_some_and(|w| w.cols() == n && w.rows() == 3 * n)
+                        && l.wo.cols() == n
+                        && l.wo.rows() == n
+                        && l.ffn_gate.is_none()
+                        && l.ffn_up.rows() == cfg.n_ff
+                        && l.ffn_up.cols() == n
+                        && l.ffn_down.cols() == cfg.n_ff
+                        && l.ffn_down.rows() == n
+                        && l.attn_norm.len() == n
+                        && l.ffn_norm.len() == n
+                        && bias(&l.attn_norm_bias, n)
+                        && bias(&l.ffn_norm_bias, n)
+                        && bias(&l.wqkv_bias, 3 * n)
+                        && bias(&l.bo, n)
+                        && bias(&l.ffn_up_bias, cfg.n_ff)
+                        && bias(&l.ffn_down_bias, n)
                 });
         }
-        let specialized_cuda = !opencl && self.batch_specialized_cpu
+        let specialized_cuda = !opencl
+            && self.batch_specialized_cpu
             && self.output_bias.is_empty()
             && cfg.attn_logit_softcapping == 0.0
             && cfg.final_logit_softcapping == 0.0
@@ -2254,27 +2393,39 @@ impl Transformer {
                         let inner = cfg.ssm_inner_size;
                         let channels = 2 * groups * dk + inner;
                         (1..=128).contains(&dk)
-                            && heads > 0 && groups > 0 && heads.is_multiple_of(groups)
+                            && heads > 0
+                            && groups > 0
+                            && heads.is_multiple_of(groups)
                             && inner == heads * dk
                             && (1..=4).contains(&cfg.ssm_conv_kernel)
                             && weights.in_proj.cols() == cfg.n_embd
                             && match &weights.gate {
-                                Some(gate) => weights.in_proj.rows() == channels
-                                    && gate.rows() == inner && gate.cols() == cfg.n_embd
-                                    && CudaBackend::supports_dtype(gate.dtype()),
+                                Some(gate) => {
+                                    weights.in_proj.rows() == channels
+                                        && gate.rows() == inner
+                                        && gate.cols() == cfg.n_embd
+                                        && CudaBackend::supports_dtype(gate.dtype())
+                                }
                                 None => weights.in_proj.rows() == channels + inner,
                             }
                             && weights.conv_by_tap.len() == channels * cfg.ssm_conv_kernel
                             && weights.conv_bias.is_empty()
-                            && weights.a.len() == heads && weights.dt.len() == heads
+                            && weights.a.len() == heads
+                            && weights.dt.len() == heads
                             && weights.norm.len() == dk
-                            && weights.out.cols() == inner && weights.out.rows() == cfg.n_embd
+                            && weights.out.cols() == inner
+                            && weights.out.rows() == cfg.n_embd
                             && weights.cuda_beta_alpha().is_some_and(|(ba, alpha)| {
-                                ba.cols() == cfg.n_embd && CudaBackend::supports_dtype(ba.dtype())
+                                ba.cols() == cfg.n_embd
+                                    && CudaBackend::supports_dtype(ba.dtype())
                                     && match alpha {
                                         None => ba.rows() == 2 * heads,
-                                        Some(a) => ba.rows() == heads && a.rows() == heads
-                                            && a.cols() == cfg.n_embd && a.dtype() == ba.dtype(),
+                                        Some(a) => {
+                                            ba.rows() == heads
+                                                && a.rows() == heads
+                                                && a.cols() == cfg.n_embd
+                                                && a.dtype() == ba.dtype()
+                                        }
                                     }
                             })
                             && CudaBackend::supports_dtype(weights.in_proj.dtype())
@@ -2302,18 +2453,26 @@ impl Transformer {
             GpuLayers::Auto | GpuLayers::All => self.config.n_layer,
         };
         for layer in self.layers.iter().take(limit) {
-            if !layer.supports_resident(opencl, self.config.arch.is_gpt2()) || layer.matrices().any(|w| w.n_bytes() > max_alloc)
+            if !layer.supports_resident(opencl, self.config.arch.is_gpt2())
+                || layer.matrices().any(|w| w.n_bytes() > max_alloc)
             {
                 break;
             }
             let delta_bytes = layer.cuda_delta().map_or(0, |w| {
                 let cfg = &self.config;
                 let (ba, alpha) = w.cuda_beta_alpha().expect("validated DeltaNet projections");
-                w.in_proj.n_bytes() + w.out.n_bytes() + w.gate.as_ref().map_or(0, TensorView::n_bytes)
-                    + ba.n_bytes() + alpha.map_or(0, TensorView::n_bytes)
-                    + 4 * (w.conv_by_tap.len() + w.dt.len() + w.a.len() + w.norm.len()
+                w.in_proj.n_bytes()
+                    + w.out.n_bytes()
+                    + w.gate.as_ref().map_or(0, TensorView::n_bytes)
+                    + ba.n_bytes()
+                    + alpha.map_or(0, TensorView::n_bytes)
+                    + 4 * (w.conv_by_tap.len()
+                        + w.dt.len()
+                        + w.a.len()
+                        + w.norm.len()
                         + cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size
-                        + (2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size) * (cfg.ssm_conv_kernel - 1))
+                        + (2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size)
+                            * (cfg.ssm_conv_kernel - 1))
             });
             layers.push(layer.resident_weight_bytes() + delta_bytes);
         }
@@ -2322,7 +2481,11 @@ impl Transformer {
         }
         let device_embedding = self.supports_device_embedding(max_alloc);
         let embedding_bytes = if device_embedding {
-            self.tok_embd.n_bytes() + self.pos_embd.as_ref().map_or(0, |p| p.rows() * p.cols() * 4)
+            self.tok_embd.n_bytes()
+                + self
+                    .pos_embd
+                    .as_ref()
+                    .map_or(0, |p| p.rows() * p.cols() * 4)
         } else {
             0
         };
@@ -2366,8 +2529,14 @@ impl Transformer {
                 * ((2 * cfg.n_embd + 2 * q_dim + 2 * kv_dim + 3 * cfg.n_ff + fused_qkv_dim) * 4
                     + max_cols.div_ceil(32) * Q8_1_BYTES)
         } else {
-            (2 * cfg.n_embd + q_dim.max(cfg.n_embd).max(cfg.ssm_inner_size) + q_dim + 2 * kv_dim + 2 * cfg.n_ff
-                + cuda_mixed_width(cfg, &self.layers) + 2 * cfg.ssm_time_step_rank) * 4
+            (2 * cfg.n_embd
+                + q_dim.max(cfg.n_embd).max(cfg.ssm_inner_size)
+                + q_dim
+                + 2 * kv_dim
+                + 2 * cfg.n_ff
+                + cuda_mixed_width(cfg, &self.layers)
+                + 2 * cfg.ssm_time_step_rank)
+                * 4
                 + max_cols.div_ceil(32) * 40
         };
         let limit = cfg
@@ -2388,8 +2557,14 @@ impl Transformer {
             } else {
                 None
             };
-            let kv_per_token = self.layers[..count].iter().filter(|l| l.cuda_delta().is_none()).count() * kv_dim * 2;
-            let rope_per_token = (self.rope.half + self.rope_local.as_ref().map_or(0, |r| r.half)) * 4;
+            let kv_per_token = self.layers[..count]
+                .iter()
+                .filter(|l| l.cuda_delta().is_none())
+                .count()
+                * kv_dim
+                * 2;
+            let rope_per_token =
+                (self.rope.half + self.rope_local.as_ref().map_or(0, |r| r.half)) * 4;
             let fits = |ctx, output| {
                 let kv = kv_per_token * ctx;
                 let rope = rope_per_token * ctx;
@@ -2403,11 +2578,19 @@ impl Transformer {
                 } else {
                     CudaBackend::flash_scratch_bytes(cfg.n_head, cfg.head_dim, ctx)
                 };
-                let extra_slots = if count == cfg.n_layer && output > 0 { batch_slots } else { 0 };
+                let extra_slots = if count == cfg.n_layer && output > 0 {
+                    batch_slots
+                } else {
+                    0
+                };
                 let batch_logits = CudaDecodeBatch::workspace_bytes(extra_slots, cfg.vocab_size);
-                let bytes = weights
-                    .saturating_add(output)
-                    .saturating_add(2 * kv + (2 * kv * extra_slots).next_multiple_of(8) + 2 * rope + flash + batch_logits);
+                let bytes = weights.saturating_add(output).saturating_add(
+                    2 * kv
+                        + (2 * kv * extra_slots).next_multiple_of(8)
+                        + 2 * rope
+                        + flash
+                        + batch_logits,
+                );
                 (kv.max(rope).max(flash) <= max_alloc && bytes <= budget).then_some(bytes)
             };
             let device_output = output.is_some_and(|size| fits(min_context, size).is_some());
@@ -2464,24 +2647,45 @@ impl Transformer {
         let cuda = self.backend.cuda_mut()?;
         let q_dim = self.config.n_head * self.config.head_dim;
         let kv_dim = self.config.n_head_kv * self.config.head_dim;
-        let max_cols = self.config.n_embd.max(q_dim).max(self.config.n_ff).max(self.config.ssm_inner_size);
+        let max_cols = self
+            .config
+            .n_embd
+            .max(q_dim)
+            .max(self.config.n_ff)
+            .max(self.config.ssm_inner_size);
         let max_seq = plan.context;
-        let kv_bytes = self.layers[..plan.layers].iter().filter(|l| l.cuda_delta().is_none()).count() * kv_dim * max_seq * 2;
+        let kv_bytes = self.layers[..plan.layers]
+            .iter()
+            .filter(|l| l.cuda_delta().is_none())
+            .count()
+            * kv_dim
+            * max_seq
+            * 2;
         let mixed_width = cuda_mixed_width(&self.config, &self.layers[..plan.layers]);
         let full = plan.device_output;
         let gpt2 = self.config.arch.is_gpt2();
         let rope_elements = max_seq * self.rope.half;
-        let flash_bytes = CudaBackend::flash_scratch_bytes(self.config.n_head, self.config.head_dim, max_seq);
+        let flash_bytes =
+            CudaBackend::flash_scratch_bytes(self.config.n_head, self.config.head_dim, max_seq);
         cuda.begin_resident_upload(plan.bytes, plan.layers);
         let mut res = GpuResidentState {
             max_seq,
-            flash_partial: if flash_bytes == 0 { 0 } else { cuda.alloc_dev(flash_bytes)? },
+            flash_partial: if flash_bytes == 0 {
+                0
+            } else {
+                cuda.alloc_dev(flash_bytes)?
+            },
             prefill: None,
             decode_batch: None,
             spec: None,
             x: cuda.alloc_dev(self.config.n_embd * 4)?,
             xb: cuda.alloc_dev(self.config.n_embd * 4)?,
-            xb2: cuda.alloc_dev(q_dim.max(self.config.n_embd).max(self.config.ssm_inner_size) * 4)?,
+            xb2: cuda.alloc_dev(
+                q_dim
+                    .max(self.config.n_embd)
+                    .max(self.config.ssm_inner_size)
+                    * 4,
+            )?,
             qkv: cuda.alloc_dev(mixed_width * 4)?,
             beta_alpha: cuda.alloc_dev(self.config.ssm_time_step_rank * 8)?,
             q: cuda.alloc_dev(q_dim * 4)?,
@@ -2506,8 +2710,10 @@ impl Transformer {
             rope_sin: cuda.upload_f32_vec(&self.rope.sin_tab[..rope_elements])?,
             rope_local: if let Some(rope) = &self.rope_local {
                 let elements = max_seq * rope.half;
-                [cuda.upload_f32_vec(&rope.cos_tab[..elements])?,
-                    cuda.upload_f32_vec(&rope.sin_tab[..elements])?]
+                [
+                    cuda.upload_f32_vec(&rope.cos_tab[..elements])?,
+                    cuda.upload_f32_vec(&rope.sin_tab[..elements])?,
+                ]
             } else {
                 [0; 2]
             },
@@ -2622,31 +2828,54 @@ impl Transformer {
         }
         res.k_cache = cuda.alloc_dev(kv_bytes)?;
         res.v_cache = cuda.alloc_dev(kv_bytes)?;
-        let batch_slots = if self.config.specialized_cpu() { 0 } else { self.options.cuda_batch_slots.min(16) };
+        let batch_slots = if self.config.specialized_cpu() {
+            0
+        } else {
+            self.options.cuda_batch_slots.min(16)
+        };
         let batch_embedding = device_embedding && (self.rope.half > 0 || res.pos_embd != 0);
         if batch_slots > 1 && batch_embedding {
-            res.decode_batch = CudaDecodeBatch::new(cuda, batch_slots, kv_bytes, self.config.vocab_size);
+            res.decode_batch =
+                CudaDecodeBatch::new(cuda, batch_slots, kv_bytes, self.config.vocab_size);
         }
         if !cuda.finish_resident_upload() {
             return None;
         }
-        let decode_slots = res.decode_batch.as_ref().map_or(0, |batch| batch.leases.len());
+        let decode_slots = res
+            .decode_batch
+            .as_ref()
+            .map_or(0, |batch| batch.leases.len());
         if batch_embedding {
             res.prefill = GpuPrefill::try_init(
-                cuda, &mut res.layers, &self.layers, &self.config, decode_slots, true,
+                cuda,
+                &mut res.layers,
+                &self.layers,
+                &self.config,
+                decode_slots,
+                true,
             );
         }
         if batch_embedding && res.prefill.is_none() {
             res.prefill = GpuPrefill::try_init(
-                cuda, &mut res.layers, &self.layers, &self.config, decode_slots, false,
+                cuda,
+                &mut res.layers,
+                &self.layers,
+                &self.config,
+                decode_slots,
+                false,
             );
         }
         if self.config.specialized_cpu() && res.prefill.is_none() {
             return None;
         }
-        let projections: Vec<_> = res.layers.iter().zip(&self.layers)
+        let projections: Vec<_> = res
+            .layers
+            .iter()
+            .zip(&self.layers)
             .filter_map(|(gl, lw)| gl.batch_projections(lw, false))
-            .flatten().flatten().collect();
+            .flatten()
+            .flatten()
+            .collect();
         cuda.cache_decode_weights(&projections);
         Some(res)
     }
@@ -2658,7 +2887,13 @@ impl Transformer {
     }
 
     /// Run exactly eight prompt tokens through the GPU-resident batch path.
-    pub fn prefill_gpu_resident_batch8(&mut self, tokens: &[u32], start_pos: usize, kv: &mut KvCache, need_logits: bool) -> Result<bool> {
+    pub fn prefill_gpu_resident_batch8(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        kv: &mut KvCache,
+        need_logits: bool,
+    ) -> Result<bool> {
         if tokens.len() != 8 {
             return Ok(false);
         }
@@ -2685,8 +2920,12 @@ impl Transformer {
         }
         self.prepare_cuda_delta_prefix(kv, start_pos)?;
         let res = self.gpu_res.as_ref().expect("checked CUDA residency");
-        let attention = CudaBatchAttention::Prefill { cache: res.cache_for(kv), start: start_pos };
-        let ok = self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::from(need_logits), dp4a)?;
+        let attention = CudaBatchAttention::Prefill {
+            cache: res.cache_for(kv),
+            start: start_pos,
+        };
+        let ok =
+            self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::from(need_logits), dp4a)?;
         self.record_cuda_delta_position(ok, end);
         if ok {
             for (i, &token) in tokens.iter().enumerate() {
@@ -2728,7 +2967,12 @@ impl Transformer {
             )));
         }
         kv.truncate(pos);
-        if pos == 0 || self.gpu_res.as_ref().is_some_and(|res| res.delta_pos == pos) {
+        if pos == 0
+            || self
+                .gpu_res
+                .as_ref()
+                .is_some_and(|res| res.delta_pos == pos)
+        {
             return Ok(());
         }
 
@@ -2755,10 +2999,18 @@ impl Transformer {
         logits: CudaBatchLogits,
         dp4a: bool,
     ) -> Result<bool> {
-        let Some(res) = &self.gpu_res else { return Ok(false) };
-        let Some(work) = &res.prefill else { return Ok(false) };
+        let Some(res) = &self.gpu_res else {
+            return Ok(false);
+        };
+        let Some(work) = &res.prefill else {
+            return Ok(false);
+        };
         let decode = matches!(attention, CudaBatchAttention::Decode { .. });
-        let capacity = if decode { work.decode_capacity() } else { work.capacity };
+        let capacity = if decode {
+            work.decode_capacity()
+        } else {
+            work.capacity
+        };
         // Speculative verification must reproduce the single-token greedy
         // path's choices, and the single path runs dp4a gemv kernels whose
         // exact integer arithmetic the f16 MMA path cannot match (measured
@@ -2768,9 +3020,8 @@ impl Transformer {
         // beyond the logical cache length (overwritten before use) and their
         // projections feed nothing: the recurrent-state enqueue below only
         // advances the real rows.
-        let tensor_cores = work.half != 0
-            && !(decode && work.d_mma_pack_scratch.is_some())
-            && !dp4a;
+        let tensor_cores =
+            work.half != 0 && !(decode && work.d_mma_pack_scratch.is_some()) && !dp4a;
         let padded = if dp4a {
             if tokens.len() <= 4 {
                 4
@@ -2782,7 +3033,8 @@ impl Transformer {
         } else {
             tokens.len()
         };
-        if tokens.is_empty() || padded > capacity
+        if tokens.is_empty()
+            || padded > capacity
             || tokens.iter().any(|&t| t as usize >= self.tok_embd.rows())
         {
             return Ok(false);
@@ -2807,22 +3059,53 @@ impl Transformer {
         };
         let scale = self.cuda_attention_scale();
         let kv_dim = self.config.n_head_kv as u32 * hd;
-        let gemm = |out, (weight, w, rows): CudaProjection<'_>, packed, bias, residual, input, rows_in_batch: u32| {
+        let gemm = |out,
+                    (weight, w, rows): CudaProjection<'_>,
+                    packed,
+                    bias,
+                    residual,
+                    input,
+                    rows_in_batch: u32| {
             let cols = w.cols();
             if tensor_cores {
                 cuda.launch_tensor_gemm_with_pack(
-                    out, work.split_k, packed, work.d_mma_pack_scratch, weight, w.dtype(),
-                    rows as u32, cols as u32, work.half, rows_in_batch, bias, residual,
+                    out,
+                    work.split_k,
+                    packed,
+                    work.d_mma_pack_scratch,
+                    weight,
+                    w.dtype(),
+                    rows as u32,
+                    cols as u32,
+                    work.half,
+                    rows_in_batch,
+                    bias,
+                    residual,
                 )
             } else if matches!(w.dtype(), DType::F32 | DType::F16 | DType::BF16) {
                 (0..u64::from(rows_in_batch)).all(|row| {
                     cuda.launch_gemv_dev(
-                        out + row * rows as u64 * 4, weight, w.dtype(), rows, cols,
-                        input + row * cols as u64 * 4, 0, bias,
+                        out + row * rows as u64 * 4,
+                        weight,
+                        w.dtype(),
+                        rows,
+                        cols,
+                        input + row * cols as u64 * 4,
+                        0,
+                        bias,
                     )
                 })
             } else {
-                cuda.launch_dp4a_gemm(out, weight, w.dtype(), rows, cols, work.q8, bias, rows_in_batch)
+                cuda.launch_dp4a_gemm(
+                    out,
+                    weight,
+                    w.dtype(),
+                    rows,
+                    cols,
+                    work.q8,
+                    bias,
+                    rows_in_batch,
+                )
             }
         };
         let norm = |weight, bias, hidden, rows| {
@@ -2836,7 +3119,9 @@ impl Transformer {
             }
         };
         let mut profile = match attention {
-            CudaBatchAttention::Prefill { start, .. } => cuda.prefill_profile(start, 3 + 10 * self.layers.len()),
+            CudaBatchAttention::Prefill { start, .. } => {
+                cuda.prefill_profile(start, 3 + 10 * self.layers.len())
+            }
             CudaBatchAttention::Decode { .. } => None,
         };
         let mut mark = |stage| {
@@ -2846,10 +3131,20 @@ impl Transformer {
         };
         let mut ok = match attention {
             CudaBatchAttention::Decode { steps } => cuda.launch_embed_batch(
-                work.x, res.tok_embd, self.tok_embd.dtype(), n_embd, steps, padded as u32,
+                work.x,
+                res.tok_embd,
+                self.tok_embd.dtype(),
+                n_embd,
+                steps,
+                padded as u32,
             ),
             CudaBatchAttention::Prefill { .. } => cuda.launch_embed_prefill(
-                work.x, res.tok_embd, self.tok_embd.dtype(), n_embd, work.tokens, tokens,
+                work.x,
+                res.tok_embd,
+                self.tok_embd.dtype(),
+                n_embd,
+                work.tokens,
+                tokens,
             ),
         };
         if res.pos_embd != 0 {
@@ -2864,13 +3159,21 @@ impl Transformer {
         for (l, lw) in self.layers.iter().enumerate() {
             let gl = &res.layers[l];
             let Some([Some(q), k, v, Some(wo), Some(up), Some(down), ba]) =
-                gl.batch_projections(lw, tensor_cores) else { return Ok(false) };
-            let [q_packed, k_packed, v_packed, wo_packed, up_packed, down_packed, ba_packed] = gl.mma_weights;
+                gl.batch_projections(lw, tensor_cores)
+            else {
+                return Ok(false);
+            };
+            let [q_packed, k_packed, v_packed, wo_packed, up_packed, down_packed, ba_packed] =
+                gl.mma_weights;
             let cache_layer = lw.specialized.as_ref().map_or(l, |cpu| cpu.cache_layer) as u32;
             let window = self.config.layer_sliding_window(l) as u32;
             let (rope, rope_half) = self.cuda_layer_rope(res, window);
             ok = ok && norm(gl.attn_norm, gl.attn_norm_bias, work.x, batch);
-            mark(if res.pos_embd != 0 { "layernorm" } else { "rmsnorm" });
+            mark(if res.pos_embd != 0 {
+                "layernorm"
+            } else {
+                "rmsnorm"
+            });
             if let Some(delta) = &gl.delta {
                 let (Some(ba), CudaBatchAttention::Prefill { start, .. }) = (ba, attention) else {
                     return Ok(false);
@@ -2882,8 +3185,17 @@ impl Transformer {
                         gemm(z, gate, k_packed, 0, false, work.norm, batch)
                     })
                     && gemm(work.beta_alpha, ba, ba_packed, 0, false, work.norm, batch)
-                    && delta.enqueue(cuda, &self.config, work.mixed, work.beta_alpha,
-                        work.attn, 0, tokens.len() as u32, start as u32, 0);
+                    && delta.enqueue(
+                        cuda,
+                        &self.config,
+                        work.mixed,
+                        work.beta_alpha,
+                        work.attn,
+                        0,
+                        tokens.len() as u32,
+                        start as u32,
+                        0,
+                    );
             } else {
                 let fused = lw.wqkv.is_some();
                 let gated = q.2 == 2 * q_dim as usize && !fused;
@@ -2891,7 +3203,8 @@ impl Transformer {
                 let q_bias = if fused { gl.wqkv_bias } else { gl.bq };
                 ok = ok && gemm(q_out, q, q_packed, q_bias, false, work.norm, batch);
                 if let (Some(k), Some(v)) = (k, v) {
-                    ok = ok && gemm(work.k, k, k_packed, gl.bk, false, work.norm, batch)
+                    ok = ok
+                        && gemm(work.k, k, k_packed, gl.bk, false, work.norm, batch)
                         && gemm(work.v, v, v_packed, gl.bv, false, work.norm, batch);
                 }
                 if fused {
@@ -2899,52 +3212,129 @@ impl Transformer {
                     ok = ok
                         && cuda.launch_copy_heads(work.q, work.mixed, q_dim, stride, 0, batch)
                         && cuda.launch_copy_heads(work.k, work.mixed, kv_dim, stride, q_dim, batch)
-                        && cuda.launch_copy_heads(work.v, work.mixed, kv_dim, stride, q_dim + kv_dim, batch);
+                        && cuda.launch_copy_heads(
+                            work.v,
+                            work.mixed,
+                            kv_dim,
+                            stride,
+                            q_dim + kv_dim,
+                            batch,
+                        );
                 } else if gated {
-                    ok = ok && cuda.launch_copy_heads(work.q, work.mixed, hd, 2 * hd, 0,
-                        batch * self.config.n_head as u32);
+                    ok = ok
+                        && cuda.launch_copy_heads(
+                            work.q,
+                            work.mixed,
+                            hd,
+                            2 * hd,
+                            0,
+                            batch * self.config.n_head as u32,
+                        );
                 }
                 mark("qkv_gemm");
                 let nh = self.config.n_head as u32;
                 let nkv = self.config.n_head_kv as u32;
-                let fuse_norm = !decode && tensor_cores && hd == 128 && rope_half == 64
-                    && neox && gl.q_norm != 0 && gl.k_norm != 0;
+                let fuse_norm = !decode
+                    && tensor_cores
+                    && hd == 128
+                    && rope_half == 64
+                    && neox
+                    && gl.q_norm != 0
+                    && gl.k_norm != 0;
                 if !fuse_norm {
                     ok = ok
                         && cuda.launch_qk_norm(work.q, gl.q_norm, hd, eps, batch * nh)
                         && cuda.launch_qk_norm(work.k, gl.k_norm, hd, eps, batch * nkv);
                 }
-                ok = ok && match attention {
-                    CudaBatchAttention::Prefill { cache: [k, v], start } => {
-                        let start = start as u32;
-                        let ms = res.max_seq as u32;
-                        let ready = if fuse_norm {
-                            cuda.launch_norm_rope_128(
-                                [work.q, work.k, work.v], [gl.q_norm, gl.k_norm], eps, [k, v],
-                                rope, 0, start, cache_layer, nh, nkv, ms, ms, batch,
-                            )
-                        } else {
-                            cuda.launch_rope_batch(work.q, rope[0], rope[1], nh, hd, rope_half, neox, start, batch)
-                                && cuda.launch_rope_batch(work.k, rope[0], rope[1], nkv, hd, rope_half, neox, start, batch)
-                                && cuda.launch_kv_write_batch_f16(
-                                    k, v, work.k, work.v, cache_layer, start, nkv, ms, hd, batch,
+                ok = ok
+                    && match attention {
+                        CudaBatchAttention::Prefill {
+                            cache: [k, v],
+                            start,
+                        } => {
+                            let start = start as u32;
+                            let ms = res.max_seq as u32;
+                            let ready = if fuse_norm {
+                                cuda.launch_norm_rope_128(
+                                    [work.q, work.k, work.v],
+                                    [gl.q_norm, gl.k_norm],
+                                    eps,
+                                    [k, v],
+                                    rope,
+                                    0,
+                                    start,
+                                    cache_layer,
+                                    nh,
+                                    nkv,
+                                    ms,
+                                    ms,
+                                    batch,
                                 )
-                        };
-                        ready && cuda.launch_flash_prefill_capped(
-                            work.attn, work.q, k, v, cache_layer, start, nh, nkv,
-                            ms, hd, scale, batch, window, self.config.attn_logit_softcapping,
-                        )
-                    }
-                    CudaBatchAttention::Decode { steps } => {
-                        cuda.launch_rope_kv_write_batch_f16(
-                            [work.q, work.k, work.v], rope, steps, cache_layer, nh, nkv, hd,
-                            res.max_seq as u32, rope_half, neox, tokens.len() as u32,
-                        ) && cuda.launch_flash_decode_batch_f16(
-                            work.attn, work.q, steps, cache_layer, nh, nkv, res.max_seq as u32,
-                            hd, scale, batch, window,
-                        )
-                    }
-                };
+                            } else {
+                                cuda.launch_rope_batch(
+                                    work.q, rope[0], rope[1], nh, hd, rope_half, neox, start, batch,
+                                ) && cuda.launch_rope_batch(
+                                    work.k, rope[0], rope[1], nkv, hd, rope_half, neox, start,
+                                    batch,
+                                ) && cuda.launch_kv_write_batch_f16(
+                                    k,
+                                    v,
+                                    work.k,
+                                    work.v,
+                                    cache_layer,
+                                    start,
+                                    nkv,
+                                    ms,
+                                    hd,
+                                    batch,
+                                )
+                            };
+                            ready
+                                && cuda.launch_flash_prefill_capped(
+                                    work.attn,
+                                    work.q,
+                                    k,
+                                    v,
+                                    cache_layer,
+                                    start,
+                                    nh,
+                                    nkv,
+                                    ms,
+                                    hd,
+                                    scale,
+                                    batch,
+                                    window,
+                                    self.config.attn_logit_softcapping,
+                                )
+                        }
+                        CudaBatchAttention::Decode { steps } => {
+                            cuda.launch_rope_kv_write_batch_f16(
+                                [work.q, work.k, work.v],
+                                rope,
+                                steps,
+                                cache_layer,
+                                nh,
+                                nkv,
+                                hd,
+                                res.max_seq as u32,
+                                rope_half,
+                                neox,
+                                tokens.len() as u32,
+                            ) && cuda.launch_flash_decode_batch_f16(
+                                work.attn,
+                                work.q,
+                                steps,
+                                cache_layer,
+                                nh,
+                                nkv,
+                                res.max_seq as u32,
+                                hd,
+                                scale,
+                                batch,
+                                window,
+                            )
+                        }
+                    };
                 if gated {
                     ok = ok && cuda.launch_attention_gate(work.attn, work.mixed, hd, batch * nh);
                 }
@@ -2952,7 +3342,9 @@ impl Transformer {
             mark("attention");
 
             let mixer_width = wo.1.cols() as u32;
-            let final_layer = tensor_cores && !decode && self.config.specialized_cpu()
+            let final_layer = tensor_cores
+                && !decode
+                && self.config.specialized_cpu()
                 && l + 1 == self.layers.len();
             if final_layer && logits == CudaBatchLogits::None {
                 return Ok(ok);
@@ -2965,33 +3357,60 @@ impl Transformer {
             let batch = batch - first;
             let hidden = work.x + u64::from(first * n_embd) * 4;
             let mixer = work.attn + u64::from(first * mixer_width) * 4;
-            ok = ok && if tensor_cores {
-                cuda.cast_tensor_input(work.half, mixer, mixer_width, mixer_width, batch)
-            } else {
-                cuda.launch_quantize_q8_1_batch(work.q8, work.attn, mixer_width, batch)
-            };
-            ok = ok && if tensor_cores && gl.post_attention_norm == 0 && gl.bo == 0 {
-                gemm(hidden, wo, wo_packed, 0, true, mixer, batch)
-            } else {
-                gemm(work.norm, wo, wo_packed, gl.bo, false, mixer, batch)
-                    && cuda.launch_norm_add(hidden, work.norm, gl.post_attention_norm, n_embd, eps, batch)
-            };
+            ok = ok
+                && if tensor_cores {
+                    cuda.cast_tensor_input(work.half, mixer, mixer_width, mixer_width, batch)
+                } else {
+                    cuda.launch_quantize_q8_1_batch(work.q8, work.attn, mixer_width, batch)
+                };
+            ok = ok
+                && if tensor_cores && gl.post_attention_norm == 0 && gl.bo == 0 {
+                    gemm(hidden, wo, wo_packed, 0, true, mixer, batch)
+                } else {
+                    gemm(work.norm, wo, wo_packed, gl.bo, false, mixer, batch)
+                        && cuda.launch_norm_add(
+                            hidden,
+                            work.norm,
+                            gl.post_attention_norm,
+                            n_embd,
+                            eps,
+                            batch,
+                        )
+                };
             mark("wo_gemm");
 
             ok = ok && norm(gl.ffn_norm, gl.ffn_norm_bias, hidden, batch);
-            mark(if res.pos_embd != 0 { "layernorm" } else { "rmsnorm" });
-            let gated = lw.ffn_gate.is_some() || lw.has_fused_gate_up();
-            let bias = if lw.ffn_gate.is_some() { 0 } else { gl.ffn_up_bias };
-            let fused_silu = tensor_cores && gated && up_packed != 0 && bias == 0
-                && up.2 == 2 * n_ff as usize && cuda.can_fuse_silu(up.1.dtype(), up.2 as u32);
-            ok = ok && if fused_silu {
-                cuda.launch_gate_up_silu(
-                    work.ffn, up_packed, up.1.dtype(), up.2 as u32, up.1.cols() as u32,
-                    work.half, batch,
-                )
+            mark(if res.pos_embd != 0 {
+                "layernorm"
             } else {
-                gemm(work.ffn, up, up_packed, bias, false, work.norm, batch)
+                "rmsnorm"
+            });
+            let gated = lw.ffn_gate.is_some() || lw.has_fused_gate_up();
+            let bias = if lw.ffn_gate.is_some() {
+                0
+            } else {
+                gl.ffn_up_bias
             };
+            let fused_silu = tensor_cores
+                && gated
+                && up_packed != 0
+                && bias == 0
+                && up.2 == 2 * n_ff as usize
+                && cuda.can_fuse_silu(up.1.dtype(), up.2 as u32);
+            ok = ok
+                && if fused_silu {
+                    cuda.launch_gate_up_silu(
+                        work.ffn,
+                        up_packed,
+                        up.1.dtype(),
+                        up.2 as u32,
+                        up.1.cols() as u32,
+                        work.half,
+                        batch,
+                    )
+                } else {
+                    gemm(work.ffn, up, up_packed, bias, false, work.norm, batch)
+                };
             mark("gate_up_gemm");
 
             ok = ok
@@ -3024,26 +3443,64 @@ impl Transformer {
                     let dst = if residual { hidden } else { work.attn };
                     let input = if fused_silu { work.ffn } else { work.half };
                     cuda.launch_tensor_gemm_with_pack(
-                        dst, work.split_k, down_packed, work.d_mma_pack_scratch, down.0,
-                        down.1.dtype(), down.2 as u32, down.1.cols() as u32, input,
-                        batch, gl.ffn_down_bias, residual,
-                    ) && (residual || cuda.launch_norm_add(
-                        hidden, work.attn, gl.post_ffw_norm, n_embd, eps, batch,
-                    ))
+                        dst,
+                        work.split_k,
+                        down_packed,
+                        work.d_mma_pack_scratch,
+                        down.0,
+                        down.1.dtype(),
+                        down.2 as u32,
+                        down.1.cols() as u32,
+                        input,
+                        batch,
+                        gl.ffn_down_bias,
+                        residual,
+                    ) && (residual
+                        || cuda.launch_norm_add(
+                            hidden,
+                            work.attn,
+                            gl.post_ffw_norm,
+                            n_embd,
+                            eps,
+                            batch,
+                        ))
                 } else {
                     let down_input_stride = if gated { 2 * n_ff } else { n_ff };
-                    let float_down = matches!(down.1.dtype(), DType::F32 | DType::F16 | DType::BF16);
+                    let float_down =
+                        matches!(down.1.dtype(), DType::F32 | DType::F16 | DType::BF16);
                     let projected = if float_down {
                         (0..u64::from(batch)).all(|row| {
                             cuda.launch_gemv_dev(
-                                work.attn + row * u64::from(n_embd) * 4, down.0, down.1.dtype(),
-                                down.2, down.1.cols(), work.ffn + row * u64::from(down_input_stride) * 4, 0, gl.ffn_down_bias,
+                                work.attn + row * u64::from(n_embd) * 4,
+                                down.0,
+                                down.1.dtype(),
+                                down.2,
+                                down.1.cols(),
+                                work.ffn + row * u64::from(down_input_stride) * 4,
+                                0,
+                                gl.ffn_down_bias,
                             )
                         })
                     } else {
-                        gemm(work.attn, down, down_packed, gl.ffn_down_bias, false, work.ffn, batch)
+                        gemm(
+                            work.attn,
+                            down,
+                            down_packed,
+                            gl.ffn_down_bias,
+                            false,
+                            work.ffn,
+                            batch,
+                        )
                     };
-                    projected && cuda.launch_norm_add(hidden, work.attn, gl.post_ffw_norm, n_embd, eps, batch)
+                    projected
+                        && cuda.launch_norm_add(
+                            hidden,
+                            work.attn,
+                            gl.post_ffw_norm,
+                            n_embd,
+                            eps,
+                            batch,
+                        )
                 };
             mark("down_gemm");
             if !ok {
@@ -3057,7 +3514,8 @@ impl Transformer {
                     res.xb,
                     res.x_q8,
                     last,
-                    res.output_norm, res.output_norm_bias,
+                    res.output_norm,
+                    res.output_norm_bias,
                     n_embd,
                     eps,
                     1,
@@ -3158,46 +3616,91 @@ impl Transformer {
                     }
                 };
             }
-            let mut ok = host_embed || cuda.launch_embed_step(
-                res.x,
-                res.tok_embd,
-                self.tok_embd.dtype(),
-                token,
-                self.config.n_embd as u32,
-                1.0,
-                step,
-            );
+            let mut ok = host_embed
+                || cuda.launch_embed_step(
+                    res.x,
+                    res.tok_embd,
+                    self.tok_embd.dtype(),
+                    token,
+                    self.config.n_embd as u32,
+                    1.0,
+                    step,
+                );
             if res.pos_embd != 0 {
-                ok = ok && cuda.launch_add_pos_emb(res.x, res.pos_embd, step, n_embd, pos as u32, 1);
+                ok =
+                    ok && cuda.launch_add_pos_emb(res.x, res.pos_embd, step, n_embd, pos as u32, 1);
             }
             mark!("embed");
-            for (l, (lw, gl)) in self.layers.iter().zip(&res.layers).enumerate().take(layer_limit) {
+            for (l, (lw, gl)) in self
+                .layers
+                .iter()
+                .zip(&res.layers)
+                .enumerate()
+                .take(layer_limit)
+            {
                 ok = ok
                     && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         res.x,
-                        gl.attn_norm, gl.attn_norm_bias,
+                        gl.attn_norm,
+                        gl.attn_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
+                mark!(if cfg.arch.is_gpt2() {
+                    "layernorm_q8_1"
+                } else {
+                    "rmsnorm_q8_1"
+                });
                 let output = if let Some(delta) = &gl.delta {
-                    let Some(w) = lw.cuda_delta() else { return false };
-                    let Some((ba, _)) = w.cuda_beta_alpha() else { return false };
-                    let project = |out, weight, w: &TensorView, rows| cuda.launch_gemv_dev(
-                        out, weight, w.dtype(), rows, w.cols(), res.xb, res.x_q8, 0,
-                    );
-                    let out_q8 = if CudaBackend::gemv_uses_q8(w.out.dtype()) { res.x_q8 } else { 0 };
-                    ok = ok && project(res.qkv, delta.in_proj, &w.in_proj, w.in_proj.rows())
+                    let Some(w) = lw.cuda_delta() else {
+                        return false;
+                    };
+                    let Some((ba, _)) = w.cuda_beta_alpha() else {
+                        return false;
+                    };
+                    let project = |out, weight, w: &TensorView, rows| {
+                        cuda.launch_gemv_dev(
+                            out,
+                            weight,
+                            w.dtype(),
+                            rows,
+                            w.cols(),
+                            res.xb,
+                            res.x_q8,
+                            0,
+                        )
+                    };
+                    let out_q8 = if CudaBackend::gemv_uses_q8(w.out.dtype()) {
+                        res.x_q8
+                    } else {
+                        0
+                    };
+                    ok = ok
+                        && project(res.qkv, delta.in_proj, &w.in_proj, w.in_proj.rows())
                         && w.gate.as_ref().is_none_or(|gate| {
                             let z = res.qkv + 4 * w.in_proj.rows() as u64;
                             project(z, delta.gate, gate, gate.rows())
                         })
-                        && project(res.beta_alpha, delta.beta_alpha, ba, 2 * cfg.ssm_time_step_rank)
-                        && delta.enqueue(cuda, cfg, res.qkv, res.beta_alpha, res.xb2,
-                            out_q8, 1, pos as u32, step);
+                        && project(
+                            res.beta_alpha,
+                            delta.beta_alpha,
+                            ba,
+                            2 * cfg.ssm_time_step_rank,
+                        )
+                        && delta.enqueue(
+                            cuda,
+                            cfg,
+                            res.qkv,
+                            res.beta_alpha,
+                            res.xb2,
+                            out_q8,
+                            1,
+                            pos as u32,
+                            step,
+                        );
                     mark!("delta");
                     &w.out
                 } else {
@@ -3206,7 +3709,13 @@ impl Transformer {
                     if let Some(w) = lw.wqkv.as_ref() {
                         ok = ok
                             && cuda.launch_gemv_dev(
-                                res.qkv, gl.wqkv, w.dtype(), w.rows(), w.cols(), res.xb, res.x_q8,
+                                res.qkv,
+                                gl.wqkv,
+                                w.dtype(),
+                                w.rows(),
+                                w.cols(),
+                                res.xb,
+                                res.x_q8,
                                 gl.wqkv_bias,
                             );
                         dq = res.qkv;
@@ -3221,13 +3730,14 @@ impl Transformer {
                         let weights = [gl.wq, gl.wk, gl.wv];
                         let tensors = [wq, wk, wv];
                         if CudaBackend::qkv_k_compatible(tensors, weights) {
-                            ok = ok && cuda.launch_qkv_k(
-                                [q_out, res.k, res.v],
-                                weights,
-                                [gl.bq, gl.bk, gl.bv],
-                                tensors,
-                                res.x_q8,
-                            );
+                            ok = ok
+                                && cuda.launch_qkv_k(
+                                    [q_out, res.k, res.v],
+                                    weights,
+                                    [gl.bq, gl.bk, gl.bv],
+                                    tensors,
+                                    res.x_q8,
+                                );
                         } else {
                             ok = ok
                                 && cuda.launch_gemv_dev(
@@ -3264,8 +3774,15 @@ impl Transformer {
                                 );
                         }
                         if gated {
-                            ok = ok && cuda.launch_copy_heads(res.q, res.qkv, hd as u32, 2 * hd as u32,
-                                0, cfg.n_head as u32);
+                            ok = ok
+                                && cuda.launch_copy_heads(
+                                    res.q,
+                                    res.qkv,
+                                    hd as u32,
+                                    2 * hd as u32,
+                                    0,
+                                    cfg.n_head as u32,
+                                );
                         }
                         dq = res.q;
                         dk = res.k;
@@ -3273,8 +3790,13 @@ impl Transformer {
                     }
                     mark!("qkv_gemv");
                     let window = cfg.layer_sliding_window(l);
-                    let start = if window == 0 { 0 } else { seq.saturating_sub(window) };
-                    let cache_layer = lw.specialized.as_ref().map_or(l, |cpu| cpu.cache_layer) as u32;
+                    let start = if window == 0 {
+                        0
+                    } else {
+                        seq.saturating_sub(window)
+                    };
+                    let cache_layer =
+                        lw.specialized.as_ref().map_or(l, |cpu| cpu.cache_layer) as u32;
                     let (rope, half) = if let Some(local) = rope_local.filter(|_| window != 0) {
                         (res.rope_local, local.half as u32)
                     } else {
@@ -3294,7 +3816,8 @@ impl Transformer {
                             self.config.n_head_kv as u32,
                             hd as u32,
                             res.max_seq as u32,
-                            half, rope_max,
+                            half,
+                            rope_max,
                             neox,
                         );
                     mark!("qk_norm+rope+kv_write");
@@ -3324,7 +3847,13 @@ impl Transformer {
                             res.flash_partial,
                         );
                     if gated {
-                        ok = ok && cuda.launch_attention_gate(res.xb2, res.qkv, hd as u32, cfg.n_head as u32);
+                        ok = ok
+                            && cuda.launch_attention_gate(
+                                res.xb2,
+                                res.qkv,
+                                hd as u32,
+                                cfg.n_head as u32,
+                            );
                     }
                     if attention_q8 != 0 {
                         mark!("flash_decode+q8_1");
@@ -3337,27 +3866,45 @@ impl Transformer {
                     }
                     &lw.wo
                 };
-                ok = ok && if gl.post_attention_norm != 0 || gl.bo != 0 {
-                    cuda.launch_gemv_dev(
-                        res.xb, gl.wo, output.dtype(), output.rows(), output.cols(), res.xb2,
-                        res.x_q8, gl.bo,
-                    )
-                        && cuda.launch_norm_add(res.x, res.xb, gl.post_attention_norm, n_embd, eps, 1)
-                } else {
-                    cuda.launch_residual_gemv(res.x, res.xb, gl.wo, output, res.xb2, res.x_q8)
-                };
+                ok = ok
+                    && if gl.post_attention_norm != 0 || gl.bo != 0 {
+                        cuda.launch_gemv_dev(
+                            res.xb,
+                            gl.wo,
+                            output.dtype(),
+                            output.rows(),
+                            output.cols(),
+                            res.xb2,
+                            res.x_q8,
+                            gl.bo,
+                        ) && cuda.launch_norm_add(
+                            res.x,
+                            res.xb,
+                            gl.post_attention_norm,
+                            n_embd,
+                            eps,
+                            1,
+                        )
+                    } else {
+                        cuda.launch_residual_gemv(res.x, res.xb, gl.wo, output, res.xb2, res.x_q8)
+                    };
                 mark!("wo_gemv");
                 ok = ok
                     && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         res.x,
-                        gl.ffn_norm, gl.ffn_norm_bias,
+                        gl.ffn_norm,
+                        gl.ffn_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
+                mark!(if cfg.arch.is_gpt2() {
+                    "layernorm_q8_1"
+                } else {
+                    "rmsnorm_q8_1"
+                });
                 if let Some(wg) = lw.ffn_gate.as_ref() {
                     if gl.ffn_up == 0 {
                         ok = ok
@@ -3408,16 +3955,24 @@ impl Transformer {
                         ok = ok && cuda.launch_silu_mul(res.hb, res.hb2, self.config.n_ff as u32);
                     }
                 } else if lw.has_fused_gate_up() {
-                    ok = ok && cuda.launch_gemv_dev(
-                        res.hb, gl.ffn_up, lw.ffn_up.dtype(), lw.ffn_up.rows(), lw.ffn_up.cols(),
-                        res.xb, res.x_q8, gl.ffn_up_bias,
-                    );
+                    ok = ok
+                        && cuda.launch_gemv_dev(
+                            res.hb,
+                            gl.ffn_up,
+                            lw.ffn_up.dtype(),
+                            lw.ffn_up.rows(),
+                            lw.ffn_up.cols(),
+                            res.xb,
+                            res.x_q8,
+                            gl.ffn_up_bias,
+                        );
                     mark!("gate_up_gemv");
-                    ok = ok && if CudaBackend::gemv_uses_q8(lw.ffn_down.dtype()) {
-                        cuda.launch_silu_mul_q8_1(res.x_q8, res.hb, res.hb2, cfg.n_ff as u32)
-                    } else {
-                        cuda.launch_silu_mul(res.hb, res.hb2, cfg.n_ff as u32)
-                    };
+                    ok = ok
+                        && if CudaBackend::gemv_uses_q8(lw.ffn_down.dtype()) {
+                            cuda.launch_silu_mul_q8_1(res.x_q8, res.hb, res.hb2, cfg.n_ff as u32)
+                        } else {
+                            cuda.launch_silu_mul(res.hb, res.hb2, cfg.n_ff as u32)
+                        };
                 } else {
                     ok = ok
                         && cuda.launch_gemv_dev(
@@ -3437,16 +3992,33 @@ impl Transformer {
                             && cuda.launch_quantize_q8_1(res.x_q8, res.hb, self.config.n_ff as u32);
                     }
                 }
-                mark!(if cfg.arch.is_gpt2() { "gelu+q8_1" } else { "silu_mul+q8_1" });
-                ok = ok && if gl.post_ffw_norm != 0 || gl.ffn_down_bias != 0 {
-                    cuda.launch_gemv_dev(
-                        res.xb, gl.ffn_down, lw.ffn_down.dtype(), lw.ffn_down.rows(),
-                        lw.ffn_down.cols(), res.hb, res.x_q8, gl.ffn_down_bias,
-                    )
-                        && cuda.launch_norm_add(res.x, res.xb, gl.post_ffw_norm, n_embd, eps, 1)
+                mark!(if cfg.arch.is_gpt2() {
+                    "gelu+q8_1"
                 } else {
-                    cuda.launch_residual_gemv(res.x, res.xb, gl.ffn_down, &lw.ffn_down, res.hb, res.x_q8)
-                };
+                    "silu_mul+q8_1"
+                });
+                ok = ok
+                    && if gl.post_ffw_norm != 0 || gl.ffn_down_bias != 0 {
+                        cuda.launch_gemv_dev(
+                            res.xb,
+                            gl.ffn_down,
+                            lw.ffn_down.dtype(),
+                            lw.ffn_down.rows(),
+                            lw.ffn_down.cols(),
+                            res.hb,
+                            res.x_q8,
+                            gl.ffn_down_bias,
+                        ) && cuda.launch_norm_add(res.x, res.xb, gl.post_ffw_norm, n_embd, eps, 1)
+                    } else {
+                        cuda.launch_residual_gemv(
+                            res.x,
+                            res.xb,
+                            gl.ffn_down,
+                            &lw.ffn_down,
+                            res.hb,
+                            res.x_q8,
+                        )
+                    };
                 mark!("down_gemv");
                 if !ok {
                     return false;
@@ -3458,12 +4030,17 @@ impl Transformer {
                         res.xb,
                         res.x_q8,
                         res.x,
-                        res.output_norm, res.output_norm_bias,
+                        res.output_norm,
+                        res.output_norm_bias,
                         n_embd,
                         eps,
                         1,
                     );
-                mark!(if cfg.arch.is_gpt2() { "layernorm_q8_1" } else { "rmsnorm_q8_1" });
+                mark!(if cfg.arch.is_gpt2() {
+                    "layernorm_q8_1"
+                } else {
+                    "rmsnorm_q8_1"
+                });
                 ok = ok
                     && cuda.launch_gemv_dev(
                         res.logits,
@@ -3660,7 +4237,9 @@ impl Transformer {
             return true;
         }
         if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
-            eprintln!("[spec-verify] ensure_spec_batch reallocating rows={rows} entry_cap={entry_cap}");
+            eprintln!(
+                "[spec-verify] ensure_spec_batch reallocating rows={rows} entry_cap={entry_cap}"
+            );
         }
         let Some(cuda) = self.backend.cuda_mut() else {
             return false;
@@ -3768,12 +4347,19 @@ impl Transformer {
             let Some(res) = self.gpu_res.as_ref() else {
                 return false;
             };
-            res.layers.iter().filter_map(|gl| gl.delta.as_ref()).all(|delta| {
-                let ok = cuda.copy_dev(snap + offset, delta.state, state_bytes)
-                    && cuda.copy_dev(snap + offset + state_bytes as u64, delta.conv_state, conv_bytes);
-                offset += (state_bytes + conv_bytes) as u64;
-                ok
-            })
+            res.layers
+                .iter()
+                .filter_map(|gl| gl.delta.as_ref())
+                .all(|delta| {
+                    let ok = cuda.copy_dev(snap + offset, delta.state, state_bytes)
+                        && cuda.copy_dev(
+                            snap + offset + state_bytes as u64,
+                            delta.conv_state,
+                            conv_bytes,
+                        );
+                    offset += (state_bytes + conv_bytes) as u64;
+                    ok
+                })
         };
         if let Some(res) = self.gpu_res.as_mut() {
             if let Some(spec) = res.spec.as_mut() {
@@ -3814,12 +4400,19 @@ impl Transformer {
             let Some(res) = self.gpu_res.as_ref() else {
                 return false;
             };
-            res.layers.iter().filter_map(|gl| gl.delta.as_ref()).all(|delta| {
-                let ok = cuda.copy_dev(delta.state, snap + offset, state_bytes)
-                    && cuda.copy_dev(delta.conv_state, snap + offset + state_bytes as u64, conv_bytes);
-                offset += (state_bytes + conv_bytes) as u64;
-                ok
-            })
+            res.layers
+                .iter()
+                .filter_map(|gl| gl.delta.as_ref())
+                .all(|delta| {
+                    let ok = cuda.copy_dev(delta.state, snap + offset, state_bytes)
+                        && cuda.copy_dev(
+                            delta.conv_state,
+                            snap + offset + state_bytes as u64,
+                            conv_bytes,
+                        );
+                    offset += (state_bytes + conv_bytes) as u64;
+                    ok
+                })
         };
         if ok {
             if let Some(res) = self.gpu_res.as_mut() {
@@ -3880,7 +4473,12 @@ impl Transformer {
     /// the direction. `asynchronous` issues stream-ordered copies that the
     /// caller may enqueue between kernel launches without host
     /// synchronization.
-    fn copy_hybrid_delta_packed(&mut self, base: u64, to_snapshot: bool, asynchronous: bool) -> bool {
+    fn copy_hybrid_delta_packed(
+        &mut self,
+        base: u64,
+        to_snapshot: bool,
+        asynchronous: bool,
+    ) -> bool {
         let Some(cuda) = self.backend.cuda() else {
             return false;
         };
@@ -4065,9 +4663,7 @@ impl Transformer {
                 break;
             };
             result.push(choice);
-            if choice as usize >= vocab
-                || (j + 1 < rows && choice != tokens[j + 1])
-            {
+            if choice as usize >= vocab || (j + 1 < rows && choice != tokens[j + 1]) {
                 // The committed prefix includes this row, so capture its
                 // end state ("before row j+1") before stopping; the walk's
                 // rollback restores exactly this snapshot.
@@ -4114,7 +4710,10 @@ impl Transformer {
         let vocab = self.config.vocab_size;
         let entry_cap = penalty.map_or(0, |penalty| penalty.entry_cap(vocab));
         if std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
-            let current = self.gpu_res.as_ref().and_then(|res| res.spec.as_ref())
+            let current = self
+                .gpu_res
+                .as_ref()
+                .and_then(|res| res.spec.as_ref())
                 .map(|spec| (spec.rows, spec.entry_cap, spec.logits));
             eprintln!(
                 "[spec-verify] rows={rows} entry_cap={entry_cap} workspace={current:?} ready={}",
@@ -4140,10 +4739,8 @@ impl Transformer {
             .as_ref()
             .ok_or_else(|| SiliexError("CUDA resident state is unavailable".into()))?
             .cache_for(kv);
-        if hybrid {
-            if !self.snapshot_hybrid_delta() {
-                return Ok(None);
-            }
+        if hybrid && !self.snapshot_hybrid_delta() {
+            return Ok(None);
         }
         let device_steps = if hybrid {
             0
@@ -4188,7 +4785,9 @@ impl Transformer {
             let attention = if hybrid {
                 CudaBatchAttention::Prefill { cache, start }
             } else {
-                CudaBatchAttention::Decode { steps: device_steps }
+                CudaBatchAttention::Decode {
+                    steps: device_steps,
+                }
             };
             let mut ok = self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::All, true)?;
             if !ok && std::env::var_os("SILIEX_SPEC_DEBUG").is_some() {
@@ -4213,8 +4812,8 @@ impl Transformer {
             // norm+gemv kernels, so a verified argmax matches a plain step.
             for i in 0..rows {
                 let hidden = work.x + (i * self.config.n_embd) as u64 * 4;
-                ok = ok
-                    && cuda.launch_norm_q8_1(
+                ok =
+                    ok && cuda.launch_norm_q8_1(
                         res.xb,
                         res.x_q8,
                         hidden,
@@ -4223,8 +4822,7 @@ impl Transformer {
                         n_embd,
                         eps,
                         1,
-                    )
-                    && cuda.launch_gemv_dev(
+                    ) && cuda.launch_gemv_dev(
                         spec.logits + i as u64 * row_bytes,
                         res.output_w,
                         self.output.dtype(),
@@ -4237,8 +4835,11 @@ impl Transformer {
             }
             if let Some(penalty) = penalty.filter(|_| greedy) {
                 let stride = (entry_cap * 8) as u64;
-                let row_entries: Vec<Vec<u8>> =
-                    windows.iter().take(rows).map(|window| penalty.pack(window, vocab)).collect();
+                let row_entries: Vec<Vec<u8>> = windows
+                    .iter()
+                    .take(rows)
+                    .map(|window| penalty.pack(window, vocab))
+                    .collect();
                 let mut packed = vec![0u8; rows * entry_cap * 8];
                 for (i, entries) in row_entries.iter().enumerate() {
                     packed[i * entry_cap * 8..i * entry_cap * 8 + entries.len()]
@@ -4299,7 +4900,10 @@ impl Transformer {
         let max_alloc = ocl.max_alloc_bytes();
         while let Some(plan) = self.resident_plan(true, budget, max_alloc) {
             if std::env::var_os("SILIEX_OPENCL_DEBUG").is_some() {
-                eprintln!("[opencl] resident plan layers={}/{} context={} bytes={} output={}", plan.layers, self.config.n_layer, plan.context, plan.bytes, plan.device_output);
+                eprintln!(
+                    "[opencl] resident plan layers={}/{} context={} bytes={} output={}",
+                    plan.layers, self.config.n_layer, plan.context, plan.bytes, plan.device_output
+                );
             }
             if let Some(res) = self.build_opencl_resident(plan) {
                 self.ocl_res = Some(res);
@@ -4412,7 +5016,8 @@ impl Transformer {
         }
         for lw in &self.layers[..plan.layers] {
             let gate = lw.ffn_gate.as_ref();
-            let pair = gate.filter(|_| lw.ffn_up_bias.is_empty())
+            let pair = gate
+                .filter(|_| lw.ffn_up_bias.is_empty())
                 .and_then(|gate| ocl.upload_weight_pair(gate, &lw.ffn_up));
             let (ffn_gate, ffn_up) = match pair {
                 Some(packed) => (packed, 0),
@@ -4565,10 +5170,27 @@ impl Transformer {
             };
             let normed = if self.config.arch.is_gpt2() {
                 ocl.launch_layernorm(
-                    res.xb, res.quant, res.x, gl.attn_norm, gl.attn_norm_bias, n_embd, eps, 0, batch,
+                    res.xb,
+                    res.quant,
+                    res.x,
+                    gl.attn_norm,
+                    gl.attn_norm_bias,
+                    n_embd,
+                    eps,
+                    0,
+                    batch,
                 )
             } else {
-                ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.attn_norm, n_embd, eps, 0, batch)
+                ocl.launch_rmsnorm(
+                    res.xb,
+                    res.quant,
+                    res.x,
+                    gl.attn_norm,
+                    n_embd,
+                    eps,
+                    0,
+                    batch,
+                )
             };
             if !normed {
                 return Ok(false);
@@ -4604,7 +5226,16 @@ impl Transformer {
                 0
             };
             if !(qkv
-                && ocl.launch_qk_norm(res.q, gl.q_norm, res.k, gl.k_norm, hd, eps, batch * nh, batch * nhkv)
+                && ocl.launch_qk_norm(
+                    res.q,
+                    gl.q_norm,
+                    res.k,
+                    gl.k_norm,
+                    hd,
+                    eps,
+                    batch * nh,
+                    batch * nhkv,
+                )
                 && ocl.launch_rope_kv_write(
                     res.q,
                     res.k,
@@ -4643,7 +5274,15 @@ impl Transformer {
                 && project(res.x, gl.wo, &lw.wo, res.xb2, gl.wo_bias, res.x)
                 && (if self.config.arch.is_gpt2() {
                     ocl.launch_layernorm(
-                        res.xb, res.quant, res.x, gl.ffn_norm, gl.ffn_norm_bias, n_embd, eps, 0, batch,
+                        res.xb,
+                        res.quant,
+                        res.x,
+                        gl.ffn_norm,
+                        gl.ffn_norm_bias,
+                        n_embd,
+                        eps,
+                        0,
+                        batch,
                     )
                 } else {
                     ocl.launch_rmsnorm(res.xb, res.quant, res.x, gl.ffn_norm, n_embd, eps, 0, batch)
@@ -4692,8 +5331,7 @@ impl Transformer {
                 (res.hb, n_ff)
             };
             if !(projected
-                && (gpt2
-                    || ocl.launch_silu_mul(res.hb, res.hb2, res.quant, n_ff, batch, packed))
+                && (gpt2 || ocl.launch_silu_mul(res.hb, res.hb2, res.quant, n_ff, batch, packed))
                 && ocl.project(
                     res.x,
                     gl.ffn_down,
@@ -4726,22 +5364,33 @@ impl Transformer {
                     1,
                 )
             } else {
-                ocl.launch_rmsnorm(res.xb, res.quant, res.x, res.output_norm, n_embd, eps, batch - 1, 1)
+                ocl.launch_rmsnorm(
+                    res.xb,
+                    res.quant,
+                    res.x,
+                    res.output_norm,
+                    n_embd,
+                    eps,
+                    batch - 1,
+                    1,
+                )
             };
-            if !final_norm || !ocl.project(
-                res.logits,
-                res.output_w,
-                self.output.dtype(),
-                self.output.rows(),
-                self.output.cols(),
-                res.xb,
-                res.quant,
-                0,
-                0,
-                1,
-                n_embd,
-                gemm_scratch,
-            ) {
+            if !final_norm
+                || !ocl.project(
+                    res.logits,
+                    res.output_w,
+                    self.output.dtype(),
+                    self.output.rows(),
+                    self.output.cols(),
+                    res.xb,
+                    res.quant,
+                    0,
+                    0,
+                    1,
+                    n_embd,
+                    gemm_scratch,
+                )
+            {
                 return Ok(false);
             }
         }
@@ -4875,8 +5524,20 @@ impl Transformer {
                 )?;
                 profile.mark("QKV");
 
-                rms_norm_heads(&mut self.q, &lw.q_norm, hd, self.config.norm_eps, &mut self.norm_tmp);
-                rms_norm_heads(&mut self.k, &lw.k_norm, hd, self.config.norm_eps, &mut self.norm_tmp);
+                rms_norm_heads(
+                    &mut self.q,
+                    &lw.q_norm,
+                    hd,
+                    self.config.norm_eps,
+                    &mut self.norm_tmp,
+                );
+                rms_norm_heads(
+                    &mut self.k,
+                    &lw.k_norm,
+                    hd,
+                    self.config.norm_eps,
+                    &mut self.norm_tmp,
+                );
             }
 
             let window = self.config.layer_sliding_window(l);
@@ -5800,8 +6461,11 @@ impl Transformer {
     fn cuda_batch_capacity(&self, kvs: &[&mut KvCache]) -> Option<usize> {
         let res = self.gpu_res.as_ref()?;
         let work = res.prefill.as_ref()?;
-        (kvs.len() > 1 && kvs.iter().all(|kv| !kv.cpu_only() && res.slot_cache(kv).is_some()))
-            .then_some(work.decode_capacity())
+        (kvs.len() > 1
+            && kvs
+                .iter()
+                .all(|kv| !kv.cpu_only() && res.slot_cache(kv).is_some()))
+        .then_some(work.decode_capacity())
     }
 
     fn decode_cuda_batch(
@@ -5816,49 +6480,70 @@ impl Transformer {
             return Err(SiliexError("token is outside the vocabulary".into()));
         }
         let mut steps = [CudaDecodeStep::default(); 16];
-        for (((kv, &pos), &token), step) in kvs.iter_mut().zip(positions).zip(tokens).zip(&mut steps) {
+        for (((kv, &pos), &token), step) in
+            kvs.iter_mut().zip(positions).zip(tokens).zip(&mut steps)
+        {
             let (pos, evicted) = kv.ensure_slot_with_eviction(pos);
             if let Some(victim) = evicted {
                 self.evict_resident_slot(kv, victim)?;
             }
-            let cache = self.gpu_res.as_ref().and_then(|res| res.slot_cache(kv))
+            let cache = self
+                .gpu_res
+                .as_ref()
+                .and_then(|res| res.slot_cache(kv))
                 .ok_or_else(|| SiliexError("CUDA decode slot was released".into()))?;
-            *step = CudaDecodeStep { token, pos: pos as u32, cache };
+            *step = CudaDecodeStep {
+                token,
+                pos: pos as u32,
+                cache,
+            };
         }
         let padded = tokens.len().next_multiple_of(4);
         for i in tokens.len()..padded {
             steps[i] = steps[i % tokens.len()];
         }
-        let res = self.gpu_res.as_ref()
+        let res = self
+            .gpu_res
+            .as_ref()
             .ok_or_else(|| SiliexError("CUDA batch resident storage disappeared".into()))?;
-        let batch = res.decode_batch.as_ref()
+        let batch = res
+            .decode_batch
+            .as_ref()
             .ok_or_else(|| SiliexError("CUDA batch KV storage disappeared".into()))?;
-        let cuda = self.backend.cuda()
+        let cuda = self
+            .backend
+            .cuda()
             .ok_or_else(|| SiliexError("CUDA backend disappeared".into()))?;
         let step_bytes = unsafe {
             // All record fields are initialized and the ABI has no padding.
-            std::slice::from_raw_parts(steps.as_ptr().cast(), padded * std::mem::size_of::<CudaDecodeStep>())
+            std::slice::from_raw_parts(
+                steps.as_ptr().cast(),
+                padded * std::mem::size_of::<CudaDecodeStep>(),
+            )
         };
         let batch_size = tokens.len();
         let greedy = greedy_ids.is_some();
         let attention = CudaBatchAttention::Decode { steps: batch.steps };
         let output = cuda.launch_decode_batch(batch.steps, step_bytes, batch_size, greedy, || {
-            self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::None, false).is_ok_and(|ok| ok)
+            self.enqueue_cuda_batch(tokens, attention, CudaBatchLogits::None, false)
+                .is_ok_and(|ok| ok)
                 && self.enqueue_cuda_batch_output(res, batch, cuda, batch_size, greedy)
         });
         let vocab = self.config.vocab_size;
-        let finished = output && if let Some(ids) = greedy_ids {
-            cuda.read_batch_tokens(ids, batch.ids)
-        } else {
-            let logits = &mut self.blogits[output_offset * vocab..(output_offset + batch_size) * vocab];
-            let copied = cuda.finish_logits(logits, batch.logits);
-            for value in logits {
-                if !value.is_finite() {
-                    *value = -1e9;
+        let finished = output
+            && if let Some(ids) = greedy_ids {
+                cuda.read_batch_tokens(ids, batch.ids)
+            } else {
+                let logits =
+                    &mut self.blogits[output_offset * vocab..(output_offset + batch_size) * vocab];
+                let copied = cuda.finish_logits(logits, batch.logits);
+                for value in logits {
+                    if !value.is_finite() {
+                        *value = -1e9;
+                    }
                 }
-            }
-            copied
-        };
+                copied
+            };
         if !finished {
             cuda.synchronize();
             return Err(SiliexError("CUDA batch decode failed".into()));
@@ -5870,10 +6555,16 @@ impl Transformer {
     }
 
     fn enqueue_cuda_batch_output(
-        &self, res: &GpuResidentState, batch: &CudaDecodeBatch, cuda: &CudaBackend,
-        batch_size: usize, greedy: bool,
+        &self,
+        res: &GpuResidentState,
+        batch: &CudaDecodeBatch,
+        cuda: &CudaBackend,
+        batch_size: usize,
+        greedy: bool,
     ) -> bool {
-        let Some(work) = &res.prefill else { return false };
+        let Some(work) = &res.prefill else {
+            return false;
+        };
         let n_embd = self.config.n_embd;
         let vocab = self.config.vocab_size;
         let eps = self.config.norm_eps;
@@ -5881,13 +6572,25 @@ impl Transformer {
         let quant_bytes = (n_embd.div_ceil(32) * Q8_1_BYTES) as u64;
         let output = if CudaBackend::supports_prefill_matrix(self.output.dtype(), n_embd, false) {
             cuda.launch_norm_q8_1(
-                work.norm, work.q8, work.x, res.output_norm, res.output_norm_bias, n_embd as u32, eps,
+                work.norm,
+                work.q8,
+                work.x,
+                res.output_norm,
+                res.output_norm_bias,
+                n_embd as u32,
+                eps,
                 batch_size.next_multiple_of(4) as u32,
             ) && (0..batch_size).step_by(8).all(|i| {
                 let rows = (batch_size - i).min(8).next_multiple_of(4) as u32;
                 cuda.launch_dp4a_gemm(
-                    batch.logits + (i * vocab * 4) as u64, res.output_w,
-                    self.output.dtype(), vocab, n_embd, work.q8 + i as u64 * quant_bytes, 0, rows,
+                    batch.logits + (i * vocab * 4) as u64,
+                    res.output_w,
+                    self.output.dtype(),
+                    vocab,
+                    n_embd,
+                    work.q8 + i as u64 * quant_bytes,
+                    0,
+                    rows,
                 )
             })
         } else {
@@ -5895,22 +6598,43 @@ impl Transformer {
                 let norm = work.norm + i as u64 * norm_bytes;
                 let q8 = work.q8 + i as u64 * quant_bytes;
                 cuda.launch_norm_q8_1(
-                    norm, q8, work.x + i as u64 * norm_bytes,
-                    res.output_norm, res.output_norm_bias, n_embd as u32, eps, 1,
+                    norm,
+                    q8,
+                    work.x + i as u64 * norm_bytes,
+                    res.output_norm,
+                    res.output_norm_bias,
+                    n_embd as u32,
+                    eps,
+                    1,
                 ) && cuda.launch_gemv_dev(
-                    batch.logits + (i * vocab * 4) as u64, res.output_w,
-                    self.output.dtype(), vocab, n_embd, norm, q8, 0,
+                    batch.logits + (i * vocab * 4) as u64,
+                    res.output_w,
+                    self.output.dtype(),
+                    vocab,
+                    n_embd,
+                    norm,
+                    q8,
+                    0,
                 )
             })
         };
-        output && (!greedy || cuda.launch_argmax_batch(
-            batch.ids, batch.argmax_scratch, batch.logits, vocab as u32, batch_size as u32,
-        ))
+        output
+            && (!greedy
+                || cuda.launch_argmax_batch(
+                    batch.ids,
+                    batch.argmax_scratch,
+                    batch.logits,
+                    vocab as u32,
+                    batch_size as u32,
+                ))
     }
 
     /// Greedy batched decode returns only token IDs from the CUDA device.
     pub fn forward_batch_greedy(
-        &mut self, tokens: &[u32], positions: &[usize], kvs: &mut [&mut KvCache],
+        &mut self,
+        tokens: &[u32],
+        positions: &[usize],
+        kvs: &mut [&mut KvCache],
     ) -> Result<Vec<u32>> {
         Self::validate_decode_batch(tokens, positions, kvs)?;
         if let Some(capacity) = self.cuda_batch_capacity(kvs) {
@@ -5918,18 +6642,28 @@ impl Transformer {
             for offset in (0..tokens.len()).step_by(capacity) {
                 let end = (offset + capacity).min(tokens.len());
                 self.decode_cuda_batch(
-                    &tokens[offset..end], &positions[offset..end], &mut kvs[offset..end],
-                    Some(&mut ids[offset..end]), offset,
+                    &tokens[offset..end],
+                    &positions[offset..end],
+                    &mut kvs[offset..end],
+                    Some(&mut ids[offset..end]),
+                    offset,
                 )?;
             }
             return Ok(ids);
         }
         let vocab = self.config.vocab_size;
-        Ok(self.forward_batch_decode(tokens, positions, kvs)?
-            .chunks_exact(vocab).map(Sampler::argmax).collect())
+        Ok(self
+            .forward_batch_decode(tokens, positions, kvs)?
+            .chunks_exact(vocab)
+            .map(Sampler::argmax)
+            .collect())
     }
 
-    fn validate_decode_batch(tokens: &[u32], positions: &[usize], kvs: &[&mut KvCache]) -> Result<()> {
+    fn validate_decode_batch(
+        tokens: &[u32],
+        positions: &[usize],
+        kvs: &[&mut KvCache],
+    ) -> Result<()> {
         let batch = tokens.len();
         if batch == 0 || batch > 16 || positions.len() != batch || kvs.len() != batch {
             return Err(SiliexError("invalid batched decode shape".into()));
@@ -5953,7 +6687,11 @@ impl Transformer {
             for offset in (0..batch).step_by(capacity) {
                 let end = (offset + capacity).min(batch);
                 self.decode_cuda_batch(
-                    &tokens[offset..end], &positions[offset..end], &mut kvs[offset..end], None, offset,
+                    &tokens[offset..end],
+                    &positions[offset..end],
+                    &mut kvs[offset..end],
+                    None,
+                    offset,
                 )?;
             }
             return Ok(&self.blogits[..batch * vocab]);
@@ -6010,7 +6748,13 @@ impl Transformer {
                 let xin = &self.bxs[t * n_embd..(t + 1) * n_embd];
                 let xout = &mut self.bxbs[t * n_embd..(t + 1) * n_embd];
                 if is_gpt2 || !lw.attn_norm_bias.is_empty() {
-                    layer_norm(xout, xin, &lw.attn_norm, opt(&lw.attn_norm_bias), self.config.norm_eps);
+                    layer_norm(
+                        xout,
+                        xin,
+                        &lw.attn_norm,
+                        opt(&lw.attn_norm_bias),
+                        self.config.norm_eps,
+                    );
                 } else {
                     rms_norm(xout, xin, &lw.attn_norm, self.config.norm_eps);
                 }
@@ -6027,8 +6771,20 @@ impl Transformer {
                 q_dim,
                 kv_dim,
             )?;
-            rms_norm_heads(&mut self.bqs[..batch * q_dim], &lw.q_norm, hd, self.config.norm_eps, &mut self.norm_tmp);
-            rms_norm_heads(&mut self.bks[..batch * kv_dim], &lw.k_norm, hd, self.config.norm_eps, &mut self.norm_tmp);
+            rms_norm_heads(
+                &mut self.bqs[..batch * q_dim],
+                &lw.q_norm,
+                hd,
+                self.config.norm_eps,
+                &mut self.norm_tmp,
+            );
+            rms_norm_heads(
+                &mut self.bks[..batch * kv_dim],
+                &lw.k_norm,
+                hd,
+                self.config.norm_eps,
+                &mut self.norm_tmp,
+            );
 
             for t in 0..batch {
                 let p = pos[t];
@@ -6090,7 +6846,13 @@ impl Transformer {
             let xin = &self.bxs[t * n_embd..(t + 1) * n_embd];
             let xout = &mut self.bxbs[t * n_embd..(t + 1) * n_embd];
             if is_gpt2 || !self.output_norm_bias.is_empty() {
-                layer_norm(xout, xin, &self.output_norm, opt(&self.output_norm_bias), self.config.norm_eps);
+                layer_norm(
+                    xout,
+                    xin,
+                    &self.output_norm,
+                    opt(&self.output_norm_bias),
+                    self.config.norm_eps,
+                );
             } else {
                 rms_norm(xout, xin, &self.output_norm, self.config.norm_eps);
             }
@@ -6418,10 +7180,11 @@ impl<'a> SpeculativeDecoder<'a> {
         let (accepted, next) = if count == 0 {
             let next = match pending {
                 Some(token) => Some(self.target_choice_single(token, pos - 1)?),
-                None => Some(
-                    self.sampler
-                        .sample(&mut self.target_next, &self.history, &mut self.target_probs),
-                ),
+                None => Some(self.sampler.sample(
+                    &mut self.target_next,
+                    &self.history,
+                    &mut self.target_probs,
+                )),
             };
             (0, next)
         } else {
@@ -6469,7 +7232,9 @@ impl<'a> SpeculativeDecoder<'a> {
                 .inspect_err(|_| self.finished = true)?;
             self.draft_next.copy_from_slice(logits);
             let probs = &mut self.draft_probs[slot];
-            return Ok(self.sampler.sample(&mut self.draft_next, &self.history, probs));
+            return Ok(self
+                .sampler
+                .sample(&mut self.draft_next, &self.history, probs));
         }
         if self.gpu_draft {
             if let Some(choice) = self.draft.forward_gpu_resident_argmax_penalized(
@@ -6559,7 +7324,7 @@ impl<'a> SpeculativeDecoder<'a> {
             let (id, value, margin) = top2(&logits);
             single.push((choice, id, value, margin, raw));
         }
-        let single_state = read_state(&self.target);
+        let single_state = read_state(self.target);
         if hybrid && !self.target.restore_hybrid_delta() {
             self.finished = true;
             return Err(SiliexError("CUDA target recurrent rollback failed".into()));
@@ -6569,10 +7334,13 @@ impl<'a> SpeculativeDecoder<'a> {
         // device-side penalties. Its ids must equal the CPU ground truth
         // bit-for-bit.
         let gpu_pen = self.penalty.as_ref().filter(|_| self.greedy);
-        match self
-            .target
-            .cuda_spec_verify_sequential(batch, start, &mut self.target_kv, gpu_pen, windows)?
-        {
+        match self.target.cuda_spec_verify_sequential(
+            batch,
+            start,
+            &mut self.target_kv,
+            gpu_pen,
+            windows,
+        )? {
             Some(SpecVerify::Ids(ids)) => {
                 for (j, id) in ids.iter().enumerate() {
                     let (s_choice, s_id, s_value, s_margin, _) = &single[j];
@@ -6590,10 +7358,14 @@ impl<'a> SpeculativeDecoder<'a> {
             return Err(SiliexError("CUDA target recurrent rollback failed".into()));
         }
         self.target_kv.truncate(start);
-        let batched = match self
-            .target
-            .cuda_spec_verify(batch, start, &mut self.target_kv, false, None, windows)?
-        {
+        let batched = match self.target.cuda_spec_verify(
+            batch,
+            start,
+            &mut self.target_kv,
+            false,
+            None,
+            windows,
+        )? {
             Some(SpecVerify::Logits(logits)) => logits,
             _ => {
                 eprintln!("[spec2] batched verification unavailable");
@@ -6625,7 +7397,7 @@ impl<'a> SpeculativeDecoder<'a> {
                 if choice == *s_choice { "" } else { " MISMATCH" }
             );
         }
-        if let (Some(single_state), Some(batch_state)) = (&single_state, read_state(&self.target)) {
+        if let (Some(single_state), Some(batch_state)) = (&single_state, read_state(self.target)) {
             let mut differing = 0usize;
             let mut max_state = 0.0f32;
             for (a, b) in single_state.iter().zip(batch_state.iter()) {
@@ -6637,8 +7409,12 @@ impl<'a> SpeculativeDecoder<'a> {
                 }
             }
             eprintln!(
-                "[spec2] recurrent state: {} words differ (max |Δ| = {max_state:e})"
-                , if differing == 0 { "BIT-EXACT".to_string() } else { differing.to_string() }
+                "[spec2] recurrent state: {} words differ (max |Δ| = {max_state:e})",
+                if differing == 0 {
+                    "BIT-EXACT".to_string()
+                } else {
+                    differing.to_string()
+                }
             );
         }
         if hybrid && !self.target.restore_hybrid_delta() {
@@ -6681,7 +7457,8 @@ impl<'a> SpeculativeDecoder<'a> {
                 } else {
                     &mut self.target_probs
                 };
-                self.sampler.sample(&mut self.draft_next, &self.history, probs)
+                self.sampler
+                    .sample(&mut self.draft_next, &self.history, probs)
             } else {
                 let (feed, at) = if i == 0 {
                     (pending.expect("pending token in the draft chain"), pos - 1)
@@ -6752,8 +7529,13 @@ impl<'a> SpeculativeDecoder<'a> {
         // standard greedy generation; stochastic verification keeps the one
         // batched pass with per-row CPU rejection sampling.
         let verify = if self.greedy {
-            self.target
-                .cuda_spec_verify_sequential(&batch, start, &mut self.target_kv, gpu_pen, &windows)
+            self.target.cuda_spec_verify_sequential(
+                &batch,
+                start,
+                &mut self.target_kv,
+                gpu_pen,
+                &windows,
+            )
         } else {
             self.target
                 .cuda_spec_verify(&batch, start, &mut self.target_kv, false, None, &windows)
@@ -6813,9 +7595,11 @@ impl<'a> SpeculativeDecoder<'a> {
                     };
                     self.sampler
                         .distribution(target, &self.history, &mut self.target_probs);
-                    next = self
-                        .sampler
-                        .correction(self.output[i], &self.target_probs, &self.draft_probs[i]);
+                    next = self.sampler.correction(
+                        self.output[i],
+                        &self.target_probs,
+                        &self.draft_probs[i],
+                    );
                     if next.is_some() {
                         break;
                     }
@@ -6862,15 +7646,13 @@ impl<'a> SpeculativeDecoder<'a> {
                 if !restored {
                     if !self.target.restore_hybrid_delta() {
                         self.finished = true;
-                        return Err(SiliexError(
-                            "CUDA recurrent state rollback failed".into(),
-                        ));
+                        return Err(SiliexError("CUDA recurrent state rollback failed".into()));
                     }
                     if self.greedy {
                         self.target_kv.truncate(start);
-                        for r in 0..committed {
+                        for (r, &token) in batch.iter().enumerate().take(committed) {
                             if !self.target.forward_cuda_step(
-                                batch[r],
+                                token,
                                 start + r,
                                 &mut self.target_kv,
                                 false,
@@ -6878,9 +7660,7 @@ impl<'a> SpeculativeDecoder<'a> {
                                 usize::MAX,
                             )? {
                                 self.finished = true;
-                                return Err(SiliexError(
-                                    "CUDA recurrent replay failed".into(),
-                                ));
+                                return Err(SiliexError("CUDA recurrent replay failed".into()));
                             }
                         }
                         restored = true;
@@ -6890,8 +7670,8 @@ impl<'a> SpeculativeDecoder<'a> {
                     // A fully rejected first block has nothing to replay; the
                     // snapshot restore plus the caller's KV truncation
                     // already leave the exact block-start state.
-                    if committed > 0 {
-                        if !self
+                    if committed > 0
+                        && !self
                             .target
                             // The stochastic replay rebuilds recurrent state
                             // the CPU rejection sampler builds on, so it must
@@ -6904,25 +7684,24 @@ impl<'a> SpeculativeDecoder<'a> {
                                 false,
                                 true,
                             )?
-                        {
-                            self.finished = true;
-                            return Err(SiliexError("CUDA recurrent replay failed".into()));
-                        }
+                    {
+                        self.finished = true;
+                        return Err(SiliexError("CUDA recurrent replay failed".into()));
                     }
                 }
             }
             if draft_hybrid {
                 if !self.draft.restore_hybrid_delta() {
                     self.finished = true;
-                    return Err(SiliexError(
-                        "CUDA draft recurrent rollback failed".into(),
-                    ));
+                    return Err(SiliexError("CUDA draft recurrent rollback failed".into()));
                 }
                 if let Some(token) = pending {
-                    if !self
-                        .draft
-                        .forward_gpu_resident(token, pos - 1, &mut self.draft_kv, false)?
-                    {
+                    if !self.draft.forward_gpu_resident(
+                        token,
+                        pos - 1,
+                        &mut self.draft_kv,
+                        false,
+                    )? {
                         self.finished = true;
                         return Err(SiliexError("CUDA draft replay failed".into()));
                     }
@@ -6945,9 +7724,12 @@ impl<'a> SpeculativeDecoder<'a> {
                 "[spec] pos={pos} proposals={proposals} accepted={accepted} drafts={:?} next={next:?}",
                 &self.output[..proposals]
             );
-            if let (Some(draft), Some(verify), Some(rollback), Some(t0)) =
-                (t_draft_ms, t_verify_ms, timing.then(std::time::Instant::now), t_draft_start)
-            {
+            if let (Some(draft), Some(verify), Some(rollback), Some(t0)) = (
+                t_draft_ms,
+                t_verify_ms,
+                timing.then(std::time::Instant::now),
+                t_draft_start,
+            ) {
                 let _ = t0;
                 eprintln!(
                     "[spec] timing ms: draft={draft:.2} verify={verify:.2} rollback={:.2}",
@@ -7280,6 +8062,7 @@ impl SelfSpeculativeDecoder {
     /// `draft_layers` layers, and [last_token, d_0..d_{k-1}] is verified
     /// through the full depth in one batched pass. A fully accepted block
     /// also carries the bonus token from the last verified row.
+    #[allow(clippy::too_many_arguments)]
     fn step_gpu(
         &mut self,
         model: &mut Transformer,
@@ -7623,7 +8406,8 @@ fn moe_ffn_one(
             *dst += weight * *src;
         }
     }
-    if let (Some(gate), Some(up), Some(down)) = (&moe.shared_gate, &moe.shared_up, &moe.shared_down) {
+    if let (Some(gate), Some(up), Some(down)) = (&moe.shared_gate, &moe.shared_up, &moe.shared_down)
+    {
         scratch.project(backend, true, hb, gate, xin)?;
         scratch.project(backend, true, hb2, up, xin)?;
         let eff = up.rows();
@@ -9835,7 +10619,6 @@ mod wave2b_tests {
         assert_close(&logits, &[0.5 * h / (h * h / 4.0 + eps).sqrt(), 0., 0., 0.]);
     }
 
-
     #[test]
     fn granite_scaling_defaults_are_identity() {
         let model = CpuFixture::new("granite", 1).model();
@@ -9911,15 +10694,24 @@ mod wave2b_tests {
         );
     }
 
-
     #[test]
     fn starcoder2_loads_layer_norm_gelu_biases_and_sliding_window() {
         let mut f = CpuFixture::new("starcoder2", 1);
         f.u32("attention.sliding_window", 3);
-        for name in ["attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"] {
+        for name in [
+            "attn_q.bias",
+            "attn_k.bias",
+            "attn_v.bias",
+            "attn_output.bias",
+        ] {
             f.set(&format!("blk.0.{name}"), &[4], vec![0.01; 4]);
         }
-        for name in ["attn_norm.bias", "ffn_norm.bias", "ffn_up.bias", "ffn_down.bias"] {
+        for name in [
+            "attn_norm.bias",
+            "ffn_norm.bias",
+            "ffn_up.bias",
+            "ffn_down.bias",
+        ] {
             f.set(&format!("blk.0.{name}"), &[4], vec![0.01; 4]);
         }
         f.set("output_norm.bias", &[4], vec![0.01; 4]);
@@ -10186,10 +10978,12 @@ mod wave2b_tests {
         f.u32("feed_forward_length", (2 * N) as u32);
         f.u32("attention.head_count", 2);
         let weights = |n, seed: u32| {
-            (0..n).map(|i| {
-                let bits = (i as u32 + 1).wrapping_mul(seed).wrapping_mul(0x9e37_79b9);
-                ((bits >> 24) as f32 - 128.0) * 0.0005
-            }).collect::<Vec<_>>()
+            (0..n)
+                .map(|i| {
+                    let bits = (i as u32 + 1).wrapping_mul(seed).wrapping_mul(0x9e37_79b9);
+                    ((bits >> 24) as f32 - 128.0) * 0.0005
+                })
+                .collect::<Vec<_>>()
         };
         f.set("token_embd.weight", &[N, 4], weights(N * 4, 11));
         f.set("position_embd.weight", &[N, 32], weights(N * 32, 17));
@@ -10206,7 +11000,11 @@ mod wave2b_tests {
             ("ffn_down", 2 * N, N, 31),
         ] {
             f.layer(0, name, &[cols, rows], weights(cols * rows, seed));
-            f.set(&format!("blk.0.{name}.bias"), &[rows], weights(rows, seed + 2));
+            f.set(
+                &format!("blk.0.{name}.bias"),
+                &[rows],
+                weights(rows, seed + 2),
+            );
         }
         let file = test_gguf(f.meta, f.entries, f.tensors);
         let mut cpu = Transformer::new(&file, 1).unwrap();
@@ -10214,7 +11012,10 @@ mod wave2b_tests {
         assert!(cpu.supports_resident_arch(true));
         let mut gpu = Transformer::with_backend(&file, 1, BackendKind::Cuda).unwrap();
         if gpu.backend.cuda().is_none() {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
         let res = gpu.gpu_res.as_ref().expect("GPT-2 CUDA residency");
@@ -10229,13 +11030,25 @@ mod wave2b_tests {
                 assert!((x - y).abs() < 0.001, "CPU {x} vs CUDA {y}");
             }
         };
-        compare(cpu.prefill(&prompt, &mut a).unwrap(), gpu.prefill(&prompt, &mut b).unwrap());
-        compare(cpu.forward(3, 8, &mut a).unwrap(), gpu.forward(3, 8, &mut b).unwrap());
+        compare(
+            cpu.prefill(&prompt, &mut a).unwrap(),
+            gpu.prefill(&prompt, &mut b).unwrap(),
+        );
+        compare(
+            cpu.forward(3, 8, &mut a).unwrap(),
+            gpu.forward(3, 8, &mut b).unwrap(),
+        );
         for (pos, token) in (9..).zip([0, 3, 1, 2, 0]) {
             let expected = cpu.forward_greedy(token, pos, &mut a).unwrap();
-            assert_eq!(gpu.forward_gpu_resident_argmax(token, pos, &mut b).unwrap(), Some(expected));
+            assert_eq!(
+                gpu.forward_gpu_resident_argmax(token, pos, &mut b).unwrap(),
+                Some(expected)
+            );
         }
-        compare(cpu.forward(1, 14, &mut a).unwrap(), gpu.forward(1, 14, &mut b).unwrap());
+        compare(
+            cpu.forward(1, 14, &mut a).unwrap(),
+            gpu.forward(1, 14, &mut b).unwrap(),
+        );
     }
 
     #[test]
@@ -10270,25 +11083,45 @@ mod wave2b_tests {
             f.u32(key, value as u32);
         }
         let weight = |n, seed| {
-            (0..n).map(|i| {
-                let v = (i as u32).wrapping_mul(seed).wrapping_mul(0x9e37_79b9);
-                ((v >> 24) as f32 - 128.0) * 0.0004
-            }).collect::<Vec<_>>()
+            (0..n)
+                .map(|i| {
+                    let v = (i as u32).wrapping_mul(seed).wrapping_mul(0x9e37_79b9);
+                    ((v >> 24) as f32 - 128.0) * 0.0004
+                })
+                .collect::<Vec<_>>()
         };
         f.set("token_embd.weight", &[width, 4], weight(width * 4, 5));
         f.set("output_norm.weight", &[width], vec![1.0; width]);
         for layer in 0..2 {
             f.layer(layer, "attn_norm", &[width], vec![1.0; width]);
             f.layer(layer, "ffn_norm", &[width], vec![0.9; width]);
-            f.layer(layer, "ffn_down", &[width, width], weight(width * width, 11));
+            f.layer(
+                layer,
+                "ffn_down",
+                &[width, width],
+                weight(width * width, 11),
+            );
             if qwen {
                 f.layer(layer, "ffn_gate", &[width, width], weight(width * width, 7));
                 f.layer(layer, "ffn_up", &[width, width], weight(width * width, 13));
                 f.layer(layer, "post_attention_norm", &[width], vec![0.8; width]);
             } else {
-                f.layer(layer, "ffn_up", &[width, 2 * width], weight(2 * width * width, 13));
-                f.set(&format!("blk.{layer}.post_attention_norm"), &[width], vec![0.2; width]);
-                f.set(&format!("blk.{layer}.post_ffw_norm"), &[width], vec![0.15; width]);
+                f.layer(
+                    layer,
+                    "ffn_up",
+                    &[width, 2 * width],
+                    weight(2 * width * width, 13),
+                );
+                f.set(
+                    &format!("blk.{layer}.post_attention_norm"),
+                    &[width],
+                    vec![0.2; width],
+                );
+                f.set(
+                    &format!("blk.{layer}.post_ffw_norm"),
+                    &[width],
+                    vec![0.15; width],
+                );
             }
             if qwen && layer == 0 {
                 let dk = 128;
@@ -10305,30 +11138,85 @@ mod wave2b_tests {
                     f.u32(key, value as u32);
                 }
                 if split_delta {
-                    f.layer(layer, "attn_qkv", &[width, channels], weight(width * channels, 17));
-                    f.layer(layer, "attn_gate", &[width, heads * dk], weight(width * heads * dk, 43));
-                    f.layer(layer, "ssm_beta", &[width, heads], weight(width * heads, 19));
-                    f.layer(layer, "ssm_alpha", &[width, heads], weight(width * heads, 47));
+                    f.layer(
+                        layer,
+                        "attn_qkv",
+                        &[width, channels],
+                        weight(width * channels, 17),
+                    );
+                    f.layer(
+                        layer,
+                        "attn_gate",
+                        &[width, heads * dk],
+                        weight(width * heads * dk, 43),
+                    );
+                    f.layer(
+                        layer,
+                        "ssm_beta",
+                        &[width, heads],
+                        weight(width * heads, 19),
+                    );
+                    f.layer(
+                        layer,
+                        "ssm_alpha",
+                        &[width, heads],
+                        weight(width * heads, 47),
+                    );
                 } else {
                     let mixed = channels + heads * dk;
-                    f.layer(layer, "attn_qkv_gate", &[width, mixed], weight(width * mixed, 17));
-                    f.layer(layer, "ssm_beta_alpha", &[width, 2 * heads], weight(2 * heads * width, 19));
+                    f.layer(
+                        layer,
+                        "attn_qkv_gate",
+                        &[width, mixed],
+                        weight(width * mixed, 17),
+                    );
+                    f.layer(
+                        layer,
+                        "ssm_beta_alpha",
+                        &[width, 2 * heads],
+                        weight(2 * heads * width, 19),
+                    );
                 }
-                f.layer(layer, "ssm_conv1d", &[4, channels], [0.1, -0.3, 0.4, 1.0].repeat(channels));
+                f.layer(
+                    layer,
+                    "ssm_conv1d",
+                    &[4, channels],
+                    [0.1, -0.3, 0.4, 1.0].repeat(channels),
+                );
                 f.set("blk.0.ssm_a", &[heads], vec![-0.5, -0.9]);
                 f.set("blk.0.ssm_dt.bias", &[heads], vec![-0.2, 0.3]);
                 f.layer(layer, "ssm_norm", &[dk], vec![0.9; dk]);
-                f.layer(layer, "ssm_out", &[heads * dk, width], weight(heads * dk * width, 23));
+                f.layer(
+                    layer,
+                    "ssm_out",
+                    &[heads * dk, width],
+                    weight(heads * dk * width, 23),
+                );
             } else {
                 f.layer(layer, "attn_q_norm", &[hd], vec![0.7; hd]);
                 f.layer(layer, "attn_k_norm", &[hd], vec![1.1; hd]);
-                f.layer(layer, "attn_output", &[q_dim, width], weight(q_dim * width, 29));
+                f.layer(
+                    layer,
+                    "attn_output",
+                    &[q_dim, width],
+                    weight(q_dim * width, 29),
+                );
                 if qwen {
-                    f.layer(layer, "attn_q", &[width, 2 * q_dim], weight(width * 2 * q_dim, 31));
+                    f.layer(
+                        layer,
+                        "attn_q",
+                        &[width, 2 * q_dim],
+                        weight(width * 2 * q_dim, 31),
+                    );
                     f.layer(layer, "attn_k", &[width, hd], weight(width * hd, 37));
                     f.layer(layer, "attn_v", &[width, hd], weight(width * hd, 41));
                 } else {
-                    f.layer(layer, "attn_qkv", &[width, q_dim + 2 * hd], weight(width * (q_dim + 2 * hd), 31));
+                    f.layer(
+                        layer,
+                        "attn_qkv",
+                        &[width, q_dim + 2 * hd],
+                        weight(width * (q_dim + 2 * hd), 31),
+                    );
                 }
             }
         }
@@ -10345,11 +11233,14 @@ mod wave2b_tests {
         }
         let gguf = test_gguf(f.meta, f.entries, f.tensors);
         let mut cpu = Transformer::new(&gguf, 1).unwrap();
-        let mut gpu = Transformer::with_options(
-            &gguf, 1, BackendKind::Cuda, TransformerOptions::default(),
-        ).unwrap();
+        let mut gpu =
+            Transformer::with_options(&gguf, 1, BackendKind::Cuda, TransformerOptions::default())
+                .unwrap();
         if gpu.backend.cuda().is_none() {
-            assert!(std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(), "CUDA device unavailable");
+            assert!(
+                std::env::var_os("SILIEX_CUDA_TEST_MMA").is_none(),
+                "CUDA device unavailable"
+            );
             return;
         }
         let res = gpu.gpu_res.as_ref().expect("CUDA resident state");
@@ -10360,20 +11251,35 @@ mod wave2b_tests {
         let mut max_error = 0.0f32;
         let mut compare = |actual: &[f32], expected: &[f32]| {
             assert_eq!(actual.len(), expected.len());
-            let error = actual.iter().zip(expected).map(|(a, b)| (a - b).abs())
+            let error = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
             max_error = max_error.max(error);
-            assert!(error < 5e-3, "prefill/decode logits differ by {error}: {actual:?} vs {expected:?}");
+            assert!(
+                error < 5e-3,
+                "prefill/decode logits differ by {error}: {actual:?} vs {expected:?}"
+            );
         };
         let prompt = [0, 2, 1, 3, 0, 1, 1, 2];
-        compare(gpu.prefill(&prompt, &mut b).unwrap(), cpu.prefill(&prompt, &mut a).unwrap());
+        compare(
+            gpu.prefill(&prompt, &mut b).unwrap(),
+            cpu.prefill(&prompt, &mut a).unwrap(),
+        );
         for (i, token) in [3, 2, 3, 1].into_iter().enumerate() {
             let pos = prompt.len() + i;
-            compare(gpu.forward(token, pos, &mut b).unwrap(), cpu.forward(token, pos, &mut a).unwrap());
+            compare(
+                gpu.forward(token, pos, &mut b).unwrap(),
+                cpu.forward(token, pos, &mut a).unwrap(),
+            );
         }
         a.truncate(5);
         b.truncate(5);
-        compare(gpu.forward(3, 5, &mut b).unwrap(), cpu.forward(3, 5, &mut a).unwrap());
+        compare(
+            gpu.forward(3, 5, &mut b).unwrap(),
+            cpu.forward(3, 5, &mut a).unwrap(),
+        );
         let alternate = [1, 3, 2, 2, 3, 0, 1, 0];
         if qwen {
             let mut other_cpu = cpu.new_kv_cache(32, KvDtype::F32);
@@ -10382,14 +11288,26 @@ mod wave2b_tests {
                 gpu.prefill(&alternate, &mut other_gpu).unwrap(),
                 cpu.prefill(&alternate, &mut other_cpu).unwrap(),
             );
-            compare(gpu.forward(1, 6, &mut b).unwrap(), cpu.forward(1, 6, &mut a).unwrap());
+            compare(
+                gpu.forward(1, 6, &mut b).unwrap(),
+                cpu.forward(1, 6, &mut a).unwrap(),
+            );
         }
         a.clear();
         b.clear();
-        compare(gpu.prefill(&alternate, &mut b).unwrap(), cpu.prefill(&alternate, &mut a).unwrap());
+        compare(
+            gpu.prefill(&alternate, &mut b).unwrap(),
+            cpu.prefill(&alternate, &mut a).unwrap(),
+        );
         let expected = cpu.forward_greedy(2, alternate.len(), &mut a).unwrap();
-        assert_eq!(gpu.forward_greedy(2, alternate.len(), &mut b).unwrap(), expected);
-        eprintln!("CUDA {:?} versus CPU max absolute logit error: {max_error:.8}", gpu.config.arch);
+        assert_eq!(
+            gpu.forward_greedy(2, alternate.len(), &mut b).unwrap(),
+            expected
+        );
+        eprintln!(
+            "CUDA {:?} versus CPU max absolute logit error: {max_error:.8}",
+            gpu.config.arch
+        );
     }
 
     #[test]
@@ -10544,8 +11462,11 @@ mod wave2b_tests {
         assert!(!gpu_resident_arch_supported(model.config.arch));
 
         let explicit_pattern = tiny_gguf(
-            "gemma3", false, Some(&[false, true, false, true, false, true]),
-        ).extract_config();
+            "gemma3",
+            false,
+            Some(&[false, true, false, true, false, true]),
+        )
+        .extract_config();
         assert_eq!(explicit_pattern.layer_sliding_window(0), 0);
         assert_eq!(explicit_pattern.layer_sliding_window(5), 2);
 

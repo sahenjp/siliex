@@ -101,9 +101,14 @@ impl Tokenizer {
         if chat_template == ChatTemplate::PlamoTranslate {
             stop_ids.extend(token_id("tokenizer.ggml.eom_token_id"));
             stop_ids.extend(
-                ["<|plamo:tag|>", "<|plamo:bos|>", "<|plamo:eos|>", "<|plamo:file_separator|>"]
-                    .into_iter()
-                    .filter_map(|piece| token_to_id.get(piece.as_bytes()).copied()),
+                [
+                    "<|plamo:tag|>",
+                    "<|plamo:bos|>",
+                    "<|plamo:eos|>",
+                    "<|plamo:file_separator|>",
+                ]
+                .into_iter()
+                .filter_map(|piece| token_to_id.get(piece.as_bytes()).copied()),
             );
         }
 
@@ -168,9 +173,18 @@ impl Tokenizer {
     /// CLI completions are raw unless a system message or a translation
     /// template requires a structured prompt.
     pub fn encode_prompt(&self, text: &str, system: &str) -> Vec<u32> {
-        let user = ChatMessage { role: ChatRole::User, content: text };
+        let user = ChatMessage {
+            role: ChatRole::User,
+            content: text,
+        };
         if !system.is_empty() {
-            self.encode_chat(&[ChatMessage { role: ChatRole::System, content: system }, user])
+            self.encode_chat(&[
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: system,
+                },
+                user,
+            ])
         } else if self.chat_template == ChatTemplate::PlamoTranslate {
             self.encode_chat(&[user])
         } else {
@@ -1383,9 +1397,21 @@ mod tests {
     #[test]
     fn plamo3_translation_uses_native_language_switch_and_one_bos() {
         let pieces = [
-            "?", "<|plamo:bos|>", "<|plamo:tag|>", "<|plamo:msg|>", "<|plamo:key|>",
-            "<|plamo:val|>", "dataset", "translation", "input", "lang", "ja", "/", "en",
-            "Hello", "output",
+            "?",
+            "<|plamo:bos|>",
+            "<|plamo:tag|>",
+            "<|plamo:msg|>",
+            "<|plamo:key|>",
+            "<|plamo:val|>",
+            "dataset",
+            "translation",
+            "input",
+            "lang",
+            "ja",
+            "/",
+            "en",
+            "Hello",
+            "output",
         ];
         let vocab: Vec<_> = pieces.iter().map(|s| s.as_bytes().to_vec()).collect();
         let (byte_to_gpt2, gpt2_to_byte) = Tokenizer::init_gpt2_byte_tables();
@@ -1408,12 +1434,20 @@ mod tests {
             gpt2_to_byte,
         };
         let auto = tok.encode_prompt("Hello", "");
-        assert_eq!(auto, [1, 2, 6, 3, 7, 2, 8, 4, 9, 5, 10, 11, 12, 3, 13, 2, 14, 3]);
+        assert_eq!(
+            auto,
+            [1, 2, 6, 3, 7, 2, 8, 4, 9, 5, 10, 11, 12, 3, 13, 2, 14, 3]
+        );
         let formatted: String = auto[1..].iter().map(|&id| pieces[id as usize]).collect();
         assert_eq!(tok.encode_prompt(&formatted, ""), auto);
-        assert_eq!(tok.encode_prompt(&format!("<|plamo:bos|>{formatted}"), ""), auto);
-        assert_eq!(tok.encode_prompt("Hello", "[plamo-translate] target_lang=ja"),
-                   [1, 2, 6, 3, 7, 2, 8, 3, 13, 2, 14, 4, 9, 5, 10, 3]);
+        assert_eq!(
+            tok.encode_prompt(&format!("<|plamo:bos|>{formatted}"), ""),
+            auto
+        );
+        assert_eq!(
+            tok.encode_prompt("Hello", "[plamo-translate] target_lang=ja"),
+            [1, 2, 6, 3, 7, 2, 8, 3, 13, 2, 14, 4, 9, 5, 10, 3]
+        );
         assert_eq!(tok.encode("Hello", true), [1, 13]);
     }
 
